@@ -1,7 +1,15 @@
 import { captureHistory, handleHistoryRequest, purgeHistory, type HistoryBindings } from './history';
 import { handlePulseRequest, type PulseBindings } from './pulse';
 
-const DEFAULT_FEATURE_SERVICE = 'https://services.arcgis.com/ZOyb2t4B0UYuYNYH/ArcGIS/rest/services/Traffic_Cameras_CDL/FeatureServer/0';
+// Traffic_Cameras_CDL was taken private by SDOT (HTTP 200 + ArcGIS 499 "Token
+// Required"), which 503'd the whole site. StormResponse_TrafficCameras is the
+// public SDOT layer that still exposes NAME/LOCATION/URL/STREAM_NAME/SERVSTAT
+// (~305 seattle.gov cameras + streams as of 2026-12). The legacy URL stays in
+// the fallback chain in case it is restored; SDOT Socrata is the last resort.
+const DEFAULT_FEATURE_SERVICE = 'https://services.arcgis.com/ZOyb2t4B0UYuYNYH/ArcGIS/rest/services/StormResponse_TrafficCameras/FeatureServer/0';
+const FALLBACK_FEATURE_SERVICES = [
+  'https://services.arcgis.com/ZOyb2t4B0UYuYNYH/ArcGIS/rest/services/Traffic_Cameras_CDL/FeatureServer/0',
+];
 const SDOT_ENDPOINT = 'https://data.seattle.gov/resource/65fc-btcc.json';
 const VIDEO_SERVER = '61e0c5d388c2e.streamlock.net';
 const VIDEO_ORIGIN = `https://${VIDEO_SERVER}:443`;
@@ -181,6 +189,31 @@ async function getSdotCameras(): Promise<Camera[]> {
   return normalizeSdot(await response.json() as SdotCamera[]);
 }
 
+// Tries the default ArcGIS layer, then legacy/replacement layers, then the
+// SDOT Socrata mirror. Any single source dying must not 503 the site again.
+async function getCamerasWithFallback(): Promise<Camera[]> {
+  let lastError: unknown = new Error('No camera source configured');
+  for (const service of [DEFAULT_FEATURE_SERVICE, ...FALLBACK_FEATURE_SERVICES]) {
+    try {
+      const cameras = await getArcGISCameras(service);
+      if (cameras.length > 0) return cameras;
+      lastError = new Error(`${service} returned 0 cameras`);
+    } catch (error) {
+      lastError = error;
+      console.error(JSON.stringify({ event: 'arcgis_source_error', service, message: error instanceof Error ? error.message : String(error) }));
+    }
+  }
+  try {
+    const cameras = await getSdotCameras();
+    if (cameras.length > 0) return cameras;
+    lastError = new Error('SDOT Socrata returned 0 cameras');
+  } catch (error) {
+    lastError = error;
+    console.error(JSON.stringify({ event: 'sdot_source_error', message: error instanceof Error ? error.message : String(error) }));
+  }
+  throw lastError instanceof Error ? lastError : new Error('All camera sources failed');
+}
+
 function card(camera: Camera, index: number): string {
   const img = `/api/image?path=${encodeURIComponent(camera.imagePath)}&w=480`;
   const liveControl = camera.videoUrl
@@ -341,7 +374,7 @@ export default {
     const pulseResponse = await handlePulseRequest(request, url, env);
     if (pulseResponse) return pulseResponse;
     if (url.pathname === '/') {
-      try { return page(await getArcGISCameras()); }
+      try { return page(await getCamerasWithFallback()); }
       catch (error) {
         console.error(JSON.stringify({ event: 'home_data_error', message: error instanceof Error ? error.message : String(error) }));
         return new Response('Camera data temporarily unavailable', { status: 503 });
@@ -350,7 +383,13 @@ export default {
     if (url.pathname === '/api/cameras') {
       try {
         const source = url.searchParams.get('source') === 'sdot' ? 'sdot' : 'arcgis';
-        const cameras = source === 'sdot' ? await getSdotCameras() : await getArcGISCameras(validatedFeatureService(url.searchParams.get('arcgis')));
+        const explicitService = url.searchParams.get('arcgis');
+        // An explicitly requested source stays strict; the default catalog is resilient.
+        const cameras = source === 'sdot'
+          ? await getSdotCameras()
+          : explicitService
+            ? await getArcGISCameras(validatedFeatureService(explicitService))
+            : await getCamerasWithFallback();
         return Response.json(cameras, { headers: { 'Cache-Control': 'public, max-age=30, s-maxage=300, stale-while-revalidate=600, stale-if-error=86400' } });
       } catch (error) {
         console.error(JSON.stringify({ event: 'camera_api_error', message: error instanceof Error ? error.message : String(error) }));
@@ -370,7 +409,7 @@ export default {
   async scheduled(controller: { scheduledTime: number }, env: Env & HistoryBindings, ctx: { waitUntil(promise: Promise<void>): void }): Promise<void> {
     ctx.waitUntil((async () => {
       try {
-        const cameras = await getArcGISCameras();
+        const cameras = await getCamerasWithFallback();
         await captureHistory(env, cameras, controller.scheduledTime);
         await purgeHistory(env, controller.scheduledTime);
       } catch (error) {
