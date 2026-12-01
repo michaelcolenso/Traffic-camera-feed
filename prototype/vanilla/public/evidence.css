@@ -105,13 +105,10 @@
 }
 
 .phase2-events {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 0.4rem;
-  overflow-x: auto;
-  padding: 0.3rem clamp(0.75rem, 2vw, 1.25rem) 0.4rem;
-  border-top: 1px solid var(--rule);
-  scrollbar-width: thin;
+  gap: 0.35rem;
+  flex: 0 0 auto;
 }
 
 .phase2-event {
@@ -120,14 +117,15 @@
   display: inline-flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.6rem;
-  max-width: min(26rem, calc(100vw - 1.5rem));
+  gap: 0.5rem;
+  max-width: 22rem;
   border: 1px solid var(--warn);
   background: var(--warn-bg);
   border-radius: var(--r-1);
-  padding: 0.3rem 0.6rem;
+  padding: 0.22rem 0.5rem;
   color: var(--ink);
   font-size: 0.75rem;
+  line-height: 1.2;
   text-align: left;
   cursor: pointer;
   transition: background-color 120ms ease, border-color 120ms ease;
@@ -146,7 +144,7 @@
 .phase2-event-copy {
   display: flex;
   align-items: baseline;
-  gap: 0.45rem;
+  gap: 0.4rem;
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
@@ -298,7 +296,10 @@
 
   .header-actions { display: block; }
   .search-wrap { display: block; width: 100%; }
-  .phase2-event { max-width: 20rem; min-height: 40px; }
+  .phase2-event { max-width: 13.5rem; padding: 0.22rem 0.45rem; }
+  .phase2-event-copy span { display: none; }
+  .pulse-summary:has(.phase2-events) > strong,
+  .pulse-summary:has(.phase2-events) > .pulse-score-inline { display: none; }
   .pulse-event-hud {
     left: 0.5rem;
     bottom: 0.5rem;
