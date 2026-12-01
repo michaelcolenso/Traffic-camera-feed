@@ -1,4 +1,5 @@
 const DEFAULT_ARCGIS = window.__DEFAULT_ARCGIS__;
+const PIN_STORAGE_KEY = 'stw:pinned:v1';
 let cameras = window.__CAMERAS__ || [];
 const bootstrapCameraCount = Number(window.__CAMERA_COUNT__ || cameras.length);
 let catalogReady = cameras.length >= bootstrapCameraCount;
@@ -15,6 +16,9 @@ const health = new Map();
 let healthRenderTimer = null;
 let map = null;
 let mapMarkers = [];
+let clusterMarkers = [];
+let mapSourceReady = false;
+let selectedMapCameraId = null;
 let mapReadyPromise = null;
 let hls = null;
 let hlsScriptPromise = null;
@@ -32,10 +36,24 @@ let pulseExpanded = false;
 let focusOpener = null;
 const PULSE_REFRESH_MS = 60000;
 
+function loadPinned() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PIN_STORAGE_KEY) || '[]');
+    return Array.isArray(raw) ? raw.filter((item) => typeof item === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+const pinnedIds = new Set(loadPinned());
+function savePinned() {
+  try { localStorage.setItem(PIN_STORAGE_KEY, JSON.stringify([...pinnedIds])); } catch {}
+}
+
 const $ = (selector) => document.querySelector(selector);
 const grid = $('#grid');
 const mapEl = $('#map');
 const search = $('#search');
+const searchClear = $('#search-clear');
 const sentinel = $('#sentinel');
 const modal = $('#modal');
 const modalBody = $('#modal-body');
@@ -50,6 +68,7 @@ const sourceError = $('#source-error');
 const pulseEl = $('#pulse');
 
 const COLLECTIONS = [
+  ['pinned', 'Pinned', 'Your saved commute cameras (stored in this browser).'],
   ['unusual', 'Visual changes', 'Current server-observed visual changes relative to recent historical baselines.'],
   ['live', 'Live streams', 'Cameras with a playable video stream.'],
   ['downtown', 'Downtown', 'Cameras canonically classified in the downtown core.'],
@@ -60,13 +79,37 @@ const COLLECTIONS = [
   ['issues', 'Signal issues', 'Cameras with recent image or stream failures.'],
 ];
 const COLLECTION_LABELS = Object.fromEntries(COLLECTIONS.map(([id, label]) => [id, label]));
-const TAXONOMY_COLLECTIONS = new Set(['downtown', 'bridges', 'i5', 'aurora']);
+const CONDITIONAL_COLLECTIONS = new Set(['pinned', 'downtown', 'bridges', 'i5', 'aurora']);
 
 function prefersReducedMotion() {
   return matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
+}
+function highlightLabel(label, query) {
+  const tokens = (query || '').trim().toLowerCase().split(/\s+/).filter((t) => t.length >= 2);
+  if (!tokens.length) return escapeHtml(label);
+  const lower = label.toLowerCase();
+  const marks = new Array(label.length).fill(false);
+  for (const token of tokens) {
+    let idx = lower.indexOf(token);
+    while (idx !== -1) {
+      for (let i = idx; i < idx + token.length; i++) marks[i] = true;
+      idx = lower.indexOf(token, idx + token.length);
+    }
+  }
+  let out = '';
+  let i = 0;
+  while (i < label.length) {
+    const active = marks[i];
+    let j = i + 1;
+    while (j < label.length && marks[j] === active) j++;
+    const chunk = escapeHtml(label.slice(i, j));
+    out += active ? `<mark class="match-hl">${chunk}</mark>` : chunk;
+    i = j;
+  }
+  return out;
 }
 function imageUrl(camera, width = 480, fresh = false, exactNow = false) {
   const bucket = exactNow ? `&v=${Date.now()}` : fresh ? `&v=${Math.floor(Date.now() / 30000)}` : '';
@@ -78,13 +121,38 @@ function pulseObservation(camera) { return pulseByCamera.get(camera.id) || null;
 function isUnusual(camera) { return Boolean(pulseObservation(camera)); }
 function baselineLearnedCount() { return Number(pulse?.camerasAnalyzed || 0); }
 
+function syncPinButtons(id) {
+  const pinned = pinnedIds.has(id);
+  const label = cameraById(id)?.label || 'camera';
+  document.querySelectorAll(`[data-pin-camera="${CSS.escape(id)}"]`).forEach((btn) => {
+    btn.classList.toggle('is-pinned', pinned);
+    btn.setAttribute('aria-pressed', String(pinned));
+    btn.setAttribute('aria-label', `${pinned ? 'Unpin' : 'Pin'} ${label}`);
+    btn.title = pinned ? 'Unpin camera' : 'Pin camera';
+    btn.textContent = btn.dataset.pinVerbose ? (pinned ? '★ Pinned' : '☆ Pin') : (pinned ? '★' : '☆');
+  });
+}
+
+function togglePin(id) {
+  if (!id) return;
+  if (pinnedIds.has(id)) pinnedIds.delete(id);
+  else pinnedIds.add(id);
+  savePinned();
+  syncPinButtons(id);
+  if (activeCollections.includes('pinned')) refilter();
+  else {
+    renderCollections();
+    if (view === 'map') renderMapMarkers();
+  }
+}
+
 function scheduleHealthRender() {
   if (healthRenderTimer) return;
   healthRenderTimer = setTimeout(() => {
     healthRenderTimer = null;
     renderCollections();
     updateCounts();
-    if (!diagnostics.hidden) renderDiagnostics();
+    if (!settings.hidden) renderDiagnostics();
   }, 120);
 }
 function noteHealth(camera, kind) {
@@ -97,6 +165,7 @@ function noteHealth(camera, kind) {
 
 function matchesCollection(camera, id) {
   const h = getHealth(camera);
+  if (id === 'pinned') return pinnedIds.has(camera.id);
   if (id === 'unusual') return isUnusual(camera);
   if (id === 'live') return Boolean(camera.videoUrl);
   if (id === 'recent') return Boolean(h.lastImageRefresh && Date.now() - h.lastImageRefresh < 60000);
@@ -137,6 +206,7 @@ function renderEmptyState() {
 
 function refilter() {
   const query = search.value;
+  if (searchClear) searchClear.hidden = !query;
   filtered = cameras.filter((camera) => {
     if (!matchesQuery(camera, query)) return false;
     if (!activeCollections.length) return true;
@@ -148,6 +218,7 @@ function refilter() {
   stopAllGridVideo();
   renderGrid(true);
   renderCollections();
+  syncCollectionModeUi();
   updateCounts();
   updateUrl();
   if (view === 'map') renderMapMarkers();
@@ -169,8 +240,11 @@ function card(camera, index) {
   const liveControl = camera.videoUrl
     ? `<button class="grid-play" type="button" data-grid-play="${escapeHtml(camera.id)}" aria-label="Play live video for ${escapeHtml(camera.label)}"><span class="play-icon" aria-hidden="true">▶</span><span class="play-label">Live</span></button>`
     : '';
+  const pinned = pinnedIds.has(camera.id);
+  const pinControl = `<button class="card-pin ${pinned ? 'is-pinned' : ''}" type="button" data-pin-camera="${escapeHtml(camera.id)}" aria-pressed="${pinned}" aria-label="${pinned ? 'Unpin' : 'Pin'} ${escapeHtml(camera.label)}" title="${pinned ? 'Unpin camera' : 'Pin camera'}">${pinned ? '★' : '☆'}</button>`;
   const { html, meta } = cardMetaHtml(camera);
-  return `<article class="camera-card" data-camera-id="${escapeHtml(camera.id)}"><div class="image-shell"><img src="${imageUrl(camera)}" alt="" width="480" height="270" ${index ? 'loading="lazy"' : 'fetchpriority="high"'} decoding="async">${liveControl}<span class="live-badge" hidden>LIVE</span></div><div class="card-copy"><h2><button class="camera-image-open" type="button" data-camera="${escapeHtml(camera.id)}">${escapeHtml(camera.label)}</button></h2><span class="card-meta ${meta.changed ? 'is-changed' : ''}"${meta.title ? ` title="${escapeHtml(meta.title)}"` : ''}>${html}</span></div></article>`;
+  const titleHtml = highlightLabel(camera.label, search.value);
+  return `<article class="camera-card" data-camera-id="${escapeHtml(camera.id)}"><div class="image-shell"><img src="${imageUrl(camera)}" alt="" width="480" height="270" ${index ? 'loading="lazy"' : 'fetchpriority="high"'} decoding="async">${liveControl}<span class="live-badge" hidden>LIVE</span></div><div class="card-copy"><h2><button class="camera-image-open" type="button" data-camera="${escapeHtml(camera.id)}">${titleHtml}</button></h2><span class="card-meta ${meta.changed ? 'is-changed' : ''}"${meta.title ? ` title="${escapeHtml(meta.title)}"` : ''}>${html}</span>${pinControl}</div></article>`;
 }
 function updateObservationBadges() {
   grid.querySelectorAll('.camera-card').forEach((cardEl) => {
@@ -244,6 +318,7 @@ function hydrateServerGrid() {
   // Bind behavior in place; the full catalog will append/upgrade after first paint.
   empty.hidden = true;
   sentinel.hidden = true;
+  for (const id of pinnedIds) syncPinButtons(id);
   bindImageHealth();
   observeCards();
   updateUrl();
@@ -254,8 +329,9 @@ function renderCollections() {
   const chips = COLLECTIONS.map(([id, label, description]) => {
     const count = cameras.filter((camera) => matchesCollection(camera, id)).length;
     const active = activeCollections.includes(id);
-    if (!count && TAXONOMY_COLLECTIONS.has(id) && !active) return '';
-    return `<button class="chip ${active ? 'active' : ''}" type="button" data-collection="${id}" title="${escapeHtml(description)}" aria-pressed="${active}">${escapeHtml(label)} <span>${count}</span></button>`;
+    if (!count && CONDITIONAL_COLLECTIONS.has(id) && !active) return '';
+    const prefix = id === 'pinned' ? '★ ' : '';
+    return `<button class="chip ${active ? 'active' : ''}" type="button" data-collection="${id}" title="${escapeHtml(description)}" aria-pressed="${active}">${prefix}${escapeHtml(label)} <span>${count}</span></button>`;
   }).join('');
   collectionsEl.innerHTML = chips
     + (activeCollections.length ? '<button class="chip" type="button" data-clear-collections>Clear all</button>' : '')
@@ -267,18 +343,26 @@ function unusualCount() { return pulseByCamera.size; }
 function updateCounts() {
   visibleCount.textContent = `${filtered.length} visible / ${cameras.length} total`;
   const unusual = unusualCount();
+  const issues = issueCount();
   statusLine.textContent = `${cameras.length} cameras · ${cameras.filter((c) => c.videoUrl).length} streams · ${source === 'arcgis' ? 'ArcGIS' : 'SDOT Socrata'} source${unusual ? ` · ${unusual} changed` : ''}`;
-  $('#diagnostics-toggle').textContent = `Diagnostics · ${issueCount()} issues`;
+  const indicator = $('#issue-indicator');
+  if (indicator) {
+    indicator.hidden = issues === 0;
+    indicator.textContent = `${issues} signal ${issues === 1 ? 'issue' : 'issues'}`;
+  }
 }
 
 function renderDiagnostics() {
-  diagnostics.innerHTML = `<div><span>Total cameras</span><strong>${cameras.length}</strong></div><div><span>Live streams</span><strong>${cameras.filter((c) => c.videoUrl).length}</strong></div><div><span>Visual changes</span><strong>${unusualCount()}</strong></div><div><span>Pulse analyzed</span><strong>${baselineLearnedCount()}</strong></div><div><span>Signal issues</span><strong>${issueCount()}</strong></div><div><span>Last feed sync</span><strong>${new Date(lastSync).toLocaleTimeString()}</strong></div><div class="diagnostics-actions"><button id="refresh-feed" type="button" class="chip accent">Refresh feed</button><button id="refresh-pulse" type="button" class="chip">Refresh Pulse</button></div>`;
+  if (!diagnostics) return;
+  diagnostics.innerHTML = `<div><span>Total cameras</span><strong>${cameras.length}</strong></div><div><span>Live streams</span><strong>${cameras.filter((c) => c.videoUrl).length}</strong></div><div><span>Pinned</span><strong>${pinnedIds.size}</strong></div><div><span>Visual changes</span><strong>${unusualCount()}</strong></div><div><span>Signal issues</span><strong>${issueCount()}</strong></div><div><span>Last feed sync</span><strong>${new Date(lastSync).toLocaleTimeString()}</strong></div><div class="diagnostics-actions"><button id="refresh-feed" type="button" class="chip accent">Refresh feed</button><button id="refresh-pulse" type="button" class="chip">Refresh Pulse</button></div>`;
   $('#refresh-feed')?.addEventListener('click', () => loadCameras(true));
   $('#refresh-pulse')?.addEventListener('click', () => loadPulse(true));
 }
 
 function syncCollectionModeUi() {
   const isAll = collectionMode === 'all';
+  const wrap = $('#match-toggle');
+  if (wrap) wrap.hidden = activeCollections.length < 2;
   $('#match-all').classList.toggle('active', isAll);
   $('#match-all').setAttribute('aria-pressed', String(isAll));
   $('#match-any').classList.toggle('active', !isAll);
@@ -293,8 +377,9 @@ function setSettingsOpen(open, scrollToTop = false) {
     mobileBtn.setAttribute('aria-expanded', String(open));
     mobileBtn.classList.toggle('active', open);
   }
-  if (open && scrollToTop) {
-    scrollTo({ top: 0, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+  if (open) {
+    renderDiagnostics();
+    if (scrollToTop) scrollTo({ top: 0, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
   }
 }
 
@@ -320,6 +405,7 @@ function updateUrl() {
 function hydrateUrl() {
   const params = new URLSearchParams(location.search);
   search.value = params.get('q') || '';
+  if (searchClear) searchClear.hidden = !search.value;
   activeCollections = (params.get('collections') || '').split(',').filter((id) => COLLECTIONS.some(([known]) => known === id));
   collectionMode = params.get('filterMode') === 'any' ? 'any' : 'all';
   focusedId = params.get('camera');
@@ -352,7 +438,7 @@ async function loadCameras(force = false) {
     } else {
       refilter();
     }
-    if (!diagnostics.hidden) renderDiagnostics();
+    if (!settings.hidden) renderDiagnostics();
   } catch (error) {
     sourceError.textContent = error instanceof Error ? error.message : 'Camera feed unavailable';
   }
@@ -413,6 +499,181 @@ function moveMapTo(options) {
   else map.flyTo(options);
 }
 
+function buildCameraGeoJson(list) {
+  return {
+    type: 'FeatureCollection',
+    features: list.map((camera) => ({
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: [camera.lng, camera.lat] },
+      properties: {
+        id: camera.id,
+        label: camera.label,
+        live: Boolean(camera.videoUrl),
+        changed: isUnusual(camera),
+        issue: Boolean(getHealth(camera).lastImageError || getHealth(camera).lastStreamError),
+      },
+    })),
+  };
+}
+
+function updateSelectedMapHalo() {
+  if (!map || !mapSourceReady || !map.getLayer('camera-points-selected')) return;
+  map.setFilter('camera-points-selected', ['==', ['get', 'id'], selectedMapCameraId || '']);
+}
+
+function closeMapPreview() {
+  selectedMapCameraId = null;
+  updateSelectedMapHalo();
+  const preview = $('#map-preview');
+  if (preview) {
+    preview.hidden = true;
+    preview.innerHTML = '';
+  }
+}
+
+function openMapPreview(id) {
+  const camera = cameraById(id);
+  if (!camera || !mapEl) return;
+  selectedMapCameraId = id;
+  updateSelectedMapHalo();
+  let preview = $('#map-preview');
+  if (!preview) {
+    mapEl.insertAdjacentHTML('beforeend', '<aside id="map-preview" class="map-preview" aria-label="Camera preview" hidden></aside>');
+    preview = $('#map-preview');
+  }
+  const obs = pulseObservation(camera);
+  const pinned = pinnedIds.has(camera.id);
+  const metaText = obs
+    ? `Visual change ${obs.score}/100 · ${obs.display?.headline || obs.reason || 'Observed change'}`
+    : camera.videoUrl
+      ? 'Live HLS stream available'
+      : 'Snapshot camera';
+  preview.hidden = false;
+  preview.innerHTML = `<div class="map-preview-media"><img src="${imageUrl(camera, 480, true)}" alt="${escapeHtml(camera.label)}" width="480" height="270"><button type="button" class="map-preview-close" data-close-preview aria-label="Close camera preview">×</button></div><div class="map-preview-body"><div class="map-preview-head"><strong>${escapeHtml(camera.label)}</strong><button type="button" class="card-pin ${pinned ? 'is-pinned' : ''}" data-pin-camera="${escapeHtml(camera.id)}" aria-pressed="${pinned}" aria-label="${pinned ? 'Unpin' : 'Pin'} ${escapeHtml(camera.label)}" title="${pinned ? 'Unpin camera' : 'Pin camera'}">${pinned ? '★' : '☆'}</button></div><p class="map-preview-meta">${escapeHtml(metaText)}</p><div class="map-preview-actions"><button type="button" class="chip accent" data-preview-inspect="${escapeHtml(camera.id)}">Inspect &amp; Time Machine →</button></div></div>`;
+  preview.querySelector('[data-close-preview]')?.addEventListener('click', closeMapPreview);
+  preview.querySelector('[data-pin-camera]')?.addEventListener('click', (event) => {
+    event.stopPropagation();
+    togglePin(camera.id);
+  });
+  preview.querySelector('[data-preview-inspect]')?.addEventListener('click', () => openFocus(camera.id));
+  if (Number.isFinite(camera.lat) && Number.isFinite(camera.lng)) {
+    moveMapTo({ center: [camera.lng, camera.lat], zoom: Math.max(map.getZoom(), 13) });
+  }
+}
+
+function syncClusterMarkers() {
+  if (!map || !mapSourceReady || !map.getLayer('camera-clusters')) return;
+  clusterMarkers.forEach((marker) => marker.remove());
+  clusterMarkers = [];
+  const features = map.queryRenderedFeatures({ layers: ['camera-clusters'] });
+  const seen = new Set();
+  for (const feature of features) {
+    const props = feature.properties;
+    if (!props?.cluster) continue;
+    const clusterId = props.cluster_id;
+    if (seen.has(clusterId)) continue;
+    seen.add(clusterId);
+    const [lng, lat] = feature.geometry.coordinates;
+    const count = Number(props.point_count || 0);
+    const hasChanged = Number(props.changedCount || 0) > 0;
+    const el = document.createElement('button');
+    el.type = 'button';
+    el.className = `map-cluster ${hasChanged ? 'has-changed' : ''}`;
+    el.textContent = String(props.point_count_abbreviated || count);
+    el.setAttribute('aria-label', `Zoom into cluster of ${count} cameras`);
+    el.addEventListener('click', async (event) => {
+      event.stopPropagation();
+      const src = map.getSource('cameras');
+      if (!src) return;
+      try {
+        const zoom = await src.getClusterExpansionZoom(clusterId);
+        moveMapTo({ center: [lng, lat], zoom: Math.min(16, zoom + 0.5) });
+      } catch {
+        moveMapTo({ center: [lng, lat], zoom: Math.min(16, map.getZoom() + 2) });
+      }
+    });
+    clusterMarkers.push(new maplibregl.Marker({ element: el }).setLngLat([lng, lat]).addTo(map));
+  }
+}
+
+function setupMapLayers() {
+  if (!map || mapSourceReady) return;
+  map.addSource('cameras', {
+    type: 'geojson',
+    data: buildCameraGeoJson([]),
+    cluster: true,
+    clusterMaxZoom: 13,
+    clusterRadius: 44,
+    clusterProperties: {
+      changedCount: ['+', ['case', ['get', 'changed'], 1, 0]],
+    },
+  });
+  map.addLayer({
+    id: 'camera-clusters',
+    type: 'circle',
+    source: 'cameras',
+    filter: ['has', 'point_count'],
+    paint: {
+      'circle-radius': 18,
+      'circle-opacity': 0.01,
+    },
+  });
+  map.addLayer({
+    id: 'camera-points',
+    type: 'circle',
+    source: 'cameras',
+    filter: ['!', ['has', 'point_count']],
+    paint: {
+      'circle-radius': ['interpolate', ['linear'], ['zoom'], 10, 6, 14, 8],
+      'circle-color': [
+        'case',
+        ['get', 'issue'], '#f26464',
+        ['get', 'changed'], '#e89c31',
+        ['get', 'live'], '#f2f2f5',
+        '#0a0a0c',
+      ],
+      'circle-stroke-width': 2,
+      'circle-stroke-color': [
+        'case',
+        ['get', 'issue'], '#f26464',
+        ['get', 'changed'], '#e89c31',
+        ['get', 'live'], '#0a0a0c',
+        '#c8c8d2',
+      ],
+    },
+  });
+  map.addLayer({
+    id: 'camera-points-selected',
+    type: 'circle',
+    source: 'cameras',
+    filter: ['==', ['get', 'id'], ''],
+    paint: {
+      'circle-radius': 13,
+      'circle-color': 'transparent',
+      'circle-stroke-width': 3,
+      'circle-stroke-color': '#68b5ff',
+    },
+  });
+
+  map.on('mouseenter', 'camera-points', () => { map.getCanvas().style.cursor = 'pointer'; });
+  map.on('mouseleave', 'camera-points', () => { map.getCanvas().style.cursor = ''; });
+  map.on('click', 'camera-points', (event) => {
+    const id = event.features?.[0]?.properties?.id;
+    if (id) openMapPreview(id);
+  });
+  map.on('click', (event) => {
+    const hit = map.queryRenderedFeatures(event.point, { layers: ['camera-points', 'camera-clusters'] });
+    if (!hit.length) closeMapPreview();
+  });
+  map.on('sourcedata', (event) => {
+    if (event.sourceId === 'cameras' && event.isSourceLoaded) syncClusterMarkers();
+  });
+  map.on('moveend', syncClusterMarkers);
+  map.on('idle', syncClusterMarkers);
+  mapSourceReady = true;
+  renderMapMarkers();
+}
+
 async function ensureMap() {
   if (map) { renderMapMarkers(); return; }
   if (!mapReadyPromise) {
@@ -451,7 +712,7 @@ async function ensureMap() {
         activeCollections = [];
         refilter();
       });
-      map.on('load', renderMapMarkers);
+      map.on('load', setupMapLayers);
     })().catch((error) => {
       mapReadyPromise = null;
       mapEl.innerHTML = `<div class="empty"><strong>Map failed to load</strong><p>${escapeHtml(error.message || String(error))}</p></div>`;
@@ -480,17 +741,32 @@ function renderMapMarkers() {
   const resetBtn = $('#map-reset-filters');
   if (resetBtn) resetBtn.hidden = !(filtered.length === 0 && (search.value.trim() || activeCollections.length));
 
-  for (const camera of mappable) {
+  if (selectedMapCameraId && !mappable.some((camera) => camera.id === selectedMapCameraId)) {
+    closeMapPreview();
+  }
+
+  if (mapSourceReady) {
+    const src = map.getSource('cameras');
+    if (src) src.setData(buildCameraGeoJson(activeEvent ? mappable.filter((c) => !eventIds.has(c.id)) : mappable));
+    if (map.getLayer('camera-points')) {
+      map.setPaintProperty('camera-points', 'circle-opacity', activeEvent ? 0.28 : 1);
+      map.setPaintProperty('camera-points', 'circle-stroke-opacity', activeEvent ? 0.28 : 1);
+    }
+    updateSelectedMapHalo();
+    map.once('idle', syncClusterMarkers);
+    syncClusterMarkers();
+  }
+
+  // Render active Pulse event members as high-priority DOM buttons above clusters
+  for (const camera of eventMembers) {
     const el = document.createElement('button');
     el.type = 'button';
-    const inEvent = eventIds.has(camera.id);
-    el.className = `camera-marker ${camera.videoUrl ? 'live' : ''} ${getHealth(camera).lastImageError ? 'issue' : ''} ${isUnusual(camera) ? 'changed' : ''} ${inEvent ? 'event-active' : activeEvent ? 'event-muted' : ''}`;
+    el.className = `camera-marker ${camera.videoUrl ? 'live' : ''} ${getHealth(camera).lastImageError ? 'issue' : ''} ${isUnusual(camera) ? 'changed' : ''} event-active`;
     el.title = camera.label;
-    el.setAttribute('aria-label', `${inEvent ? 'Active area camera: ' : 'View '}${camera.label}`);
+    el.setAttribute('aria-label', `Active area camera: ${camera.label}`);
     el.addEventListener('click', (event) => {
       event.stopPropagation();
-      openFocus(camera.id);
-      moveMapTo({ center: [camera.lng, camera.lat], zoom: Math.max(map.getZoom(), 13) });
+      openMapPreview(camera.id);
     });
     mapMarkers.push(new maplibregl.Marker({ element: el }).setLngLat([camera.lng, camera.lat]).addTo(map));
   }
@@ -1046,7 +1322,7 @@ async function loadPulse(force = false) {
       updateObservationBadges();
       if (view === 'map') renderMapMarkers();
     }
-    if (!diagnostics.hidden) renderDiagnostics();
+    if (!settings.hidden) renderDiagnostics();
   } catch {
     if (!pulse) {
       pulseEl.innerHTML = '<div class="pulse-bar pulse-error"><div class="pulse-summary"><span class="pulse-kicker">Pulse</span><strong>Temporarily unavailable</strong></div><div class="pulse-controls"><button id="pulse-retry" type="button" class="chip">Retry</button></div></div>';
@@ -1075,12 +1351,13 @@ function openFocus(id, restoreFocusId = null) {
   const observationCopy = observation
     ? `<span class="focus-obs">Visual change ${observation.score}/100 · ${escapeHtml(observation.display?.headline || observation.reason || 'Observed change')}</span>`
     : '';
+  const pinned = pinnedIds.has(camera.id);
   const initialUpdated = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
   const mediaHtml = camera.videoUrl
     ? `<video id="focus-video" controls muted playsinline autoplay poster="${imageUrl(camera, 960, true)}"></video><img id="focus-snapshot-fallback" hidden src="${imageUrl(camera, 960, true)}" alt="${escapeHtml(camera.label)}" width="960" height="540">`
     : `<img id="focus-snapshot" src="${imageUrl(camera, 960, true)}" alt="${escapeHtml(camera.label)}" width="960" height="540">`;
 
-  modalBody.innerHTML = `<div class="focus-head"><p class="focus-kicker">Camera inspection · ${index >= 0 ? `${index + 1} / ${set.length}` : ''}</p><h2 id="focus-title">${escapeHtml(camera.label)}</h2><div class="focus-meta-row"><span id="focus-updated" class="focus-updated">Loaded ${initialUpdated}</span>${observationCopy}</div></div><div class="focus-media">${mediaHtml}<img id="history-frame" class="history-frame" hidden alt="Historical frame for ${escapeHtml(camera.label)}"><div id="focus-stream-status" class="stream-status" role="status" hidden></div></div><section id="time-machine" class="time-machine" aria-live="polite"><div class="time-machine-empty"><strong>Traffic Time Machine</strong><span>Loading recent history…</span></div></section><div class="focus-actions"><button id="focus-prev" type="button" class="chip" data-focus="${escapeHtml(prev?.id || id)}" data-nav="focus-prev">← Previous</button><button id="refresh-focus" type="button" class="chip">Refresh</button><button id="focus-next" type="button" class="chip" data-focus="${escapeHtml(next?.id || id)}" data-nav="focus-next">Next →</button>${camera.webUrl ? `<a class="chip" href="${escapeHtml(camera.webUrl)}" target="_blank" rel="noopener noreferrer">SDOT page ↗</a>` : ''}<span class="focus-kbd-hint">←/→ switch · R refresh · Esc close</span></div>${nearby ? `<div class="nearby"><p>Nearby cameras</p><div class="nearby-list">${nearby}</div></div>` : ''}`;
+  modalBody.innerHTML = `<div class="focus-head"><p class="focus-kicker">Camera inspection · ${index >= 0 ? `${index + 1} / ${set.length}` : ''}</p><h2 id="focus-title">${escapeHtml(camera.label)}</h2><div class="focus-meta-row"><span id="focus-updated" class="focus-updated">Loaded ${initialUpdated}</span>${observationCopy}</div></div><div class="focus-media">${mediaHtml}<img id="history-frame" class="history-frame" hidden alt="Historical frame for ${escapeHtml(camera.label)}"><div id="focus-stream-status" class="stream-status" role="status" hidden></div></div><section id="time-machine" class="time-machine" aria-live="polite"><div class="time-machine-empty"><strong>Traffic Time Machine</strong><span>Loading recent history…</span></div></section><div class="focus-actions"><button id="focus-prev" type="button" class="chip" data-focus="${escapeHtml(prev?.id || id)}" data-nav="focus-prev">← Previous</button><button id="refresh-focus" type="button" class="chip">Refresh</button><button id="focus-pin" type="button" class="chip ${pinned ? 'is-pinned' : ''}" data-pin-camera="${escapeHtml(camera.id)}" data-pin-verbose="1" aria-pressed="${pinned}" aria-label="${pinned ? 'Unpin' : 'Pin'} ${escapeHtml(camera.label)}">${pinned ? '★ Pinned' : '☆ Pin'}</button><button id="focus-next" type="button" class="chip" data-focus="${escapeHtml(next?.id || id)}" data-nav="focus-next">Next →</button>${camera.webUrl ? `<a class="chip" href="${escapeHtml(camera.webUrl)}" target="_blank" rel="noopener noreferrer">SDOT page ↗</a>` : ''}<span class="focus-kbd-hint">←/→ switch · R refresh · Esc close</span></div>${nearby ? `<div class="nearby"><p>Nearby cameras</p><div class="nearby-list">${nearby}</div></div>` : ''}`;
 
   if (!modal.open) modal.showModal();
   if (restoreFocusId) $(`#${restoreFocusId}`)?.focus();
@@ -1124,6 +1401,13 @@ grid.addEventListener('click', (event) => {
     const id = play.dataset.gridPlay;
     if (gridPlayers.has(id)) stopGridVideo(id);
     else startGridVideo(id, 'manual');
+    return;
+  }
+  const pin = event.target.closest('[data-pin-camera]');
+  if (pin) {
+    event.preventDefault();
+    event.stopPropagation();
+    togglePin(pin.dataset.pinCamera);
     return;
   }
   const target = event.target.closest('.camera-image-open, .camera-card');
@@ -1173,6 +1457,11 @@ pulseEl?.addEventListener('click', (event) => {
 });
 
 modalBody.addEventListener('click', (event) => {
+  const pin = event.target.closest('[data-pin-camera]');
+  if (pin) {
+    togglePin(pin.dataset.pinCamera);
+    return;
+  }
   const button = event.target.closest('[data-focus]');
   if (button) openFocus(button.dataset.focus, button.dataset.nav || null);
 });
@@ -1212,10 +1501,17 @@ document.addEventListener('keydown', (event) => {
   } else if (event.key === 'Escape' && document.activeElement === search && search.value) {
     search.value = '';
     refilter();
+  } else if (event.key === 'Escape' && view === 'map' && selectedMapCameraId) {
+    closeMapPreview();
   }
 });
 
 search.addEventListener('input', refilter);
+searchClear?.addEventListener('click', () => {
+  search.value = '';
+  refilter();
+  search.focus();
+});
 collectionsEl.addEventListener('click', (event) => {
   const button = event.target.closest('button');
   if (!button) return;
@@ -1232,6 +1528,10 @@ collectionsEl.addEventListener('click', (event) => {
 
 $('#match-all').addEventListener('click', () => { collectionMode = 'all'; syncCollectionModeUi(); refilter(); });
 $('#match-any').addEventListener('click', () => { collectionMode = 'any'; syncCollectionModeUi(); refilter(); });
+$('#issue-indicator')?.addEventListener('click', () => {
+  if (!activeCollections.includes('issues')) activeCollections = [...activeCollections, 'issues'];
+  refilter();
+});
 $('#grid-view').addEventListener('click', () => setView('grid'));
 $('#map-view').addEventListener('click', () => setView('map'));
 document.querySelectorAll('[data-mobile-view]').forEach((button) => button.addEventListener('click', () => setView(button.dataset.mobileView)));
@@ -1248,11 +1548,6 @@ $('#apply-source').addEventListener('click', async () => {
   featureService = $('#arcgis-url').value.trim() || DEFAULT_ARCGIS;
   await loadCameras(true);
   if (!sourceError.textContent) setSettingsOpen(false);
-});
-$('#diagnostics-toggle').addEventListener('click', () => {
-  diagnostics.hidden = !diagnostics.hidden;
-  $('#diagnostics-toggle').setAttribute('aria-expanded', String(!diagnostics.hidden));
-  if (!diagnostics.hidden) renderDiagnostics();
 });
 
 new IntersectionObserver(([entry]) => {
