@@ -97,6 +97,8 @@ function classifyCamera(label: string, lat: number, lng: number): string[] {
   if (/\bbridge\b|\bfremont\b|\bballard\b|\bmontlake\b|\buniversity bridge\b|\bspokane st(?:reet)?\b|\bwest seattle bridge\b/.test(value)) collections.push('bridges');
   if (/\b(?:i-?5|interstate\s*5)\b/.test(value)) collections.push('i5');
   if (/\b(?:aurora(?: ave(?:nue)?)?|sr-?\s*99|state route\s*99|highway\s*99|hwy\s*99|99)\b/.test(value)) collections.push('aurora');
+  if (/\balaskan way\b|\belliott ave(?:nue)?\b|\bwestern ave(?:nue)?\b|\bwaterfront\b|\bferry\b|\bcolman\b/.test(value)) collections.push('waterfront');
+  if (/\bmercer(?:\s+st(?:reet)?)?\b|\bdenny way\b|\bfairview ave(?:nue)?\b|\bwestlake ave(?:nue)?\b|\bterry ave(?:nue)?\b|\bsouth lake union\b|\bslu\b/.test(value)) collections.push('mercer');
 
   return collections;
 }
@@ -230,20 +232,19 @@ const INITIAL_COLLECTIONS: Array<[string, string]> = [
   ['bridges', 'Bridges'],
   ['i5', 'I-5'],
   ['aurora', 'Aurora / 99'],
-  ['recent', 'Recently refreshed'],
-  ['issues', 'Signal issues'],
+  ['waterfront', 'Waterfront'],
+  ['mercer', 'Mercer / SLU'],
 ];
 
 function initialCollectionCount(cameras: Camera[], id: string): number {
   if (id === 'live') return cameras.filter((camera) => Boolean(camera.videoUrl)).length;
-  if (id === 'recent' || id === 'issues') return 0;
   return cameras.filter((camera) => camera.collections.includes(id)).length;
 }
 
 function initialCollectionButtons(cameras: Camera[]): string {
   const chips = INITIAL_COLLECTIONS.flatMap(([id, label]) => {
     const count = initialCollectionCount(cameras, id);
-    if (!count && !['live', 'recent', 'issues'].includes(id)) return [];
+    if (!count && id !== 'live') return [];
     return [`<button class="chip" type="button" data-collection="${id}" aria-pressed="false">${esc(label)} <span>${count}</span></button>`];
   }).join('');
   return `${chips}<button class="chip live-grid-toggle" type="button" data-live-grid aria-pressed="false" title="Autoplay up to 4 visible live cameras, muted"><i class="rec-dot" aria-hidden="true"></i>Live Grid</button>`;

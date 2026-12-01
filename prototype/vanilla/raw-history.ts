@@ -1,3 +1,5 @@
+import { measureRawVisual } from './visual-fingerprint';
+
 export type RawHistoryCamera = {
   id: string;
   label: string;
@@ -130,11 +132,25 @@ async function captureOne(env: ReadyBindings, camera: RawHistoryCamera, captured
       httpMetadata: { contentType, cacheControl: 'public, max-age=31536000, immutable' },
       customMetadata: { cameraId: camera.id, capturedAt: String(capturedAt), sha256, processing: 'raw-passthrough' },
     });
+    const visual = measureRawVisual(bytes, contentType);
+    if (visual) {
+      visualFingerprint = visual.fingerprint;
+      meanLuma = visual.meanLuma;
+      visualContrast = visual.contrast;
+    }
   } else {
     duplicate = 1;
     visualFingerprint = latest.visual_fingerprint;
     meanLuma = latest.mean_luma;
     visualContrast = latest.visual_contrast;
+    if (!visualFingerprint) {
+      const visual = measureRawVisual(bytes, contentType);
+      if (visual) {
+        visualFingerprint = visual.fingerprint;
+        meanLuma = visual.meanLuma;
+        visualContrast = visual.contrast;
+      }
+    }
   }
 
   await env.HISTORY_DB.prepare(

@@ -75,11 +75,12 @@ const COLLECTIONS = [
   ['bridges', 'Bridges', 'Bridge approaches and named bridge cameras.'],
   ['i5', 'I-5', 'Interstate 5 corridor cameras when present in the selected source.'],
   ['aurora', 'Aurora / 99', 'Aurora Avenue and SR-99 cameras.'],
-  ['recent', 'Recently refreshed', 'Cameras refreshed successfully within the last minute.'],
+  ['waterfront', 'Waterfront', 'Alaskan Way, Elliott Ave, Western Ave, and ferry terminal cameras.'],
+  ['mercer', 'Mercer / SLU', 'Mercer St, Denny Way, Fairview, Westlake, and South Lake Union cameras.'],
   ['issues', 'Signal issues', 'Cameras with recent image or stream failures.'],
 ];
 const COLLECTION_LABELS = Object.fromEntries(COLLECTIONS.map(([id, label]) => [id, label]));
-const CONDITIONAL_COLLECTIONS = new Set(['pinned', 'downtown', 'bridges', 'i5', 'aurora']);
+const CONDITIONAL_COLLECTIONS = new Set(['pinned', 'downtown', 'bridges', 'i5', 'aurora', 'waterfront', 'mercer', 'issues']);
 
 function prefersReducedMotion() {
   return matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -124,6 +125,9 @@ function baselineLearnedCount() { return Number(pulse?.camerasAnalyzed || 0); }
 function syncPinButtons(id) {
   const pinned = pinnedIds.has(id);
   const label = cameraById(id)?.label || 'camera';
+  document.querySelectorAll(`.camera-card[data-camera-id="${CSS.escape(id)}"]`).forEach((cardEl) => {
+    cardEl.classList.toggle('is-pinned', pinned);
+  });
   document.querySelectorAll(`[data-pin-camera="${CSS.escape(id)}"]`).forEach((btn) => {
     btn.classList.toggle('is-pinned', pinned);
     btn.setAttribute('aria-pressed', String(pinned));
@@ -142,6 +146,7 @@ function togglePin(id) {
   if (activeCollections.includes('pinned')) refilter();
   else {
     renderCollections();
+    if (!settings.hidden) renderDiagnostics();
     if (view === 'map') renderMapMarkers();
   }
 }
@@ -213,7 +218,11 @@ function refilter() {
     const values = activeCollections.map((id) => matchesCollection(camera, id));
     return collectionMode === 'all' ? values.every(Boolean) : values.some(Boolean);
   });
-  if (activeCollections.includes('unusual')) filtered.sort((a, b) => (pulseObservation(b)?.score || 0) - (pulseObservation(a)?.score || 0));
+  if (activeCollections.includes('unusual')) {
+    filtered.sort((a, b) => (pulseObservation(b)?.score || 0) - (pulseObservation(a)?.score || 0));
+  } else if (pinnedIds.size > 0) {
+    filtered.sort((a, b) => (pinnedIds.has(b.id) ? 1 : 0) - (pinnedIds.has(a.id) ? 1 : 0));
+  }
   visible = matchMedia('(min-width:768px)').matches ? 16 : 6;
   stopAllGridVideo();
   renderGrid(true);
@@ -244,7 +253,7 @@ function card(camera, index) {
   const pinControl = `<button class="card-pin ${pinned ? 'is-pinned' : ''}" type="button" data-pin-camera="${escapeHtml(camera.id)}" aria-pressed="${pinned}" aria-label="${pinned ? 'Unpin' : 'Pin'} ${escapeHtml(camera.label)}" title="${pinned ? 'Unpin camera' : 'Pin camera'}">${pinned ? '★' : '☆'}</button>`;
   const { html, meta } = cardMetaHtml(camera);
   const titleHtml = highlightLabel(camera.label, search.value);
-  return `<article class="camera-card" data-camera-id="${escapeHtml(camera.id)}"><div class="image-shell"><img src="${imageUrl(camera)}" alt="" width="480" height="270" ${index ? 'loading="lazy"' : 'fetchpriority="high"'} decoding="async">${liveControl}<span class="live-badge" hidden>LIVE</span></div><div class="card-copy"><h2><button class="camera-image-open" type="button" data-camera="${escapeHtml(camera.id)}">${titleHtml}</button></h2><span class="card-meta ${meta.changed ? 'is-changed' : ''}"${meta.title ? ` title="${escapeHtml(meta.title)}"` : ''}>${html}</span>${pinControl}</div></article>`;
+  return `<article class="camera-card ${pinned ? 'is-pinned' : ''}" data-camera-id="${escapeHtml(camera.id)}"><div class="image-shell"><img src="${imageUrl(camera)}" alt="" width="480" height="270" ${index ? 'loading="lazy"' : 'fetchpriority="high"'} decoding="async">${liveControl}<span class="live-badge" hidden>LIVE</span></div><div class="card-copy"><h2><button class="camera-image-open" type="button" data-camera="${escapeHtml(camera.id)}">${titleHtml}</button></h2><span class="card-meta ${meta.changed ? 'is-changed' : ''}"${meta.title ? ` title="${escapeHtml(meta.title)}"` : ''}>${html}</span>${pinControl}</div></article>`;
 }
 function updateObservationBadges() {
   grid.querySelectorAll('.camera-card').forEach((cardEl) => {
@@ -258,14 +267,45 @@ function updateObservationBadges() {
     else metaEl.removeAttribute('title');
   });
 }
+function setCardOffline(cardEl, camera, offline) {
+  if (!cardEl || !camera) return;
+  const shell = cardEl.querySelector('.image-shell');
+  const img = shell?.querySelector('img');
+  cardEl.classList.toggle('is-offline', offline);
+  if (!shell) return;
+  let plate = shell.querySelector('.offline-plate');
+  if (offline) {
+    if (img && !gridPlayers.has(camera.id)) img.hidden = true;
+    if (!plate) {
+      shell.insertAdjacentHTML('beforeend', `<div class="offline-plate" role="status"><strong>Snapshot offline</strong><span>Feed did not respond</span><button type="button" class="chip offline-retry" data-retry-image="${escapeHtml(camera.id)}">Retry</button></div>`);
+    } else {
+      const retryBtn = plate.querySelector('[data-retry-image]');
+      if (retryBtn) { retryBtn.textContent = 'Retry'; retryBtn.disabled = false; }
+    }
+  } else {
+    plate?.remove();
+    if (img && !gridPlayers.has(camera.id)) img.hidden = false;
+  }
+}
 function bindImageHealth(root = grid) {
   root.querySelectorAll('.camera-card img').forEach((img) => {
     if (img.dataset.healthBound) return;
     img.dataset.healthBound = '1';
-    const camera = cameraById(img.closest('.camera-card')?.dataset.cameraId);
-    if (!camera) return;
-    img.addEventListener('load', () => noteHealth(camera, 'refresh'));
-    img.addEventListener('error', () => noteHealth(camera, 'image-error'));
+    const cardEl = img.closest('.camera-card');
+    const camera = cameraById(cardEl?.dataset.cameraId);
+    if (!camera || !cardEl) return;
+    img.addEventListener('load', () => {
+      setCardOffline(cardEl, camera, false);
+      noteHealth(camera, 'refresh');
+    });
+    img.addEventListener('error', () => {
+      setCardOffline(cardEl, camera, true);
+      noteHealth(camera, 'image-error');
+    });
+    if (img.complete && img.naturalWidth === 0) {
+      setCardOffline(cardEl, camera, true);
+      noteHealth(camera, 'image-error');
+    }
   });
 }
 
@@ -428,7 +468,7 @@ async function loadCameras(force = false) {
     window.__CAMERAS__ = next;
     catalogReady = true;
     lastSync = Date.now();
-    if (upgradingBootstrap && !search.value && !activeCollections.length && view === 'grid') {
+    if (upgradingBootstrap && !search.value && !activeCollections.length && !pinnedIds.size && view === 'grid') {
       filtered = cameras;
       visible = matchMedia('(min-width:768px)').matches ? 16 : 6;
       renderGrid(false);
@@ -561,11 +601,22 @@ function openMapPreview(id) {
   }
 }
 
-function syncClusterMarkers() {
+let lastClusterSignature = '';
+let clusterSyncQueued = false;
+
+function scheduleClusterSync() {
+  if (clusterSyncQueued) return;
+  clusterSyncQueued = true;
+  requestAnimationFrame(() => {
+    clusterSyncQueued = false;
+    syncClusterMarkers();
+  });
+}
+
+function syncClusterMarkers(force = false) {
   if (!map || !mapSourceReady || !map.getLayer('camera-clusters')) return;
-  clusterMarkers.forEach((marker) => marker.remove());
-  clusterMarkers = [];
   const features = map.queryRenderedFeatures({ layers: ['camera-clusters'] });
+  const clusters = [];
   const seen = new Set();
   for (const feature of features) {
     const props = feature.properties;
@@ -573,26 +624,39 @@ function syncClusterMarkers() {
     const clusterId = props.cluster_id;
     if (seen.has(clusterId)) continue;
     seen.add(clusterId);
-    const [lng, lat] = feature.geometry.coordinates;
-    const count = Number(props.point_count || 0);
-    const hasChanged = Number(props.changedCount || 0) > 0;
+    clusters.push({
+      clusterId,
+      lng: feature.geometry.coordinates[0],
+      lat: feature.geometry.coordinates[1],
+      count: Number(props.point_count || 0),
+      abbreviated: String(props.point_count_abbreviated || props.point_count || 0),
+      hasChanged: Number(props.changedCount || 0) > 0,
+    });
+  }
+  const signature = clusters.map((c) => `${c.clusterId}:${c.count}:${c.hasChanged ? 1 : 0}`).sort().join('|');
+  if (!force && signature === lastClusterSignature) return;
+  lastClusterSignature = signature;
+
+  clusterMarkers.forEach((marker) => marker.remove());
+  clusterMarkers = [];
+  for (const cluster of clusters) {
     const el = document.createElement('button');
     el.type = 'button';
-    el.className = `map-cluster ${hasChanged ? 'has-changed' : ''}`;
-    el.textContent = String(props.point_count_abbreviated || count);
-    el.setAttribute('aria-label', `Zoom into cluster of ${count} cameras`);
+    el.className = `map-cluster ${cluster.hasChanged ? 'has-changed' : ''}`;
+    el.textContent = cluster.abbreviated;
+    el.setAttribute('aria-label', `Zoom into cluster of ${cluster.count} cameras`);
     el.addEventListener('click', async (event) => {
       event.stopPropagation();
       const src = map.getSource('cameras');
       if (!src) return;
       try {
-        const zoom = await src.getClusterExpansionZoom(clusterId);
-        moveMapTo({ center: [lng, lat], zoom: Math.min(16, zoom + 0.5) });
+        const zoom = await src.getClusterExpansionZoom(cluster.clusterId);
+        moveMapTo({ center: [cluster.lng, cluster.lat], zoom: Math.min(16, zoom + 0.5) });
       } catch {
-        moveMapTo({ center: [lng, lat], zoom: Math.min(16, map.getZoom() + 2) });
+        moveMapTo({ center: [cluster.lng, cluster.lat], zoom: Math.min(16, map.getZoom() + 2) });
       }
     });
-    clusterMarkers.push(new maplibregl.Marker({ element: el }).setLngLat([lng, lat]).addTo(map));
+    clusterMarkers.push(new maplibregl.Marker({ element: el }).setLngLat([cluster.lng, cluster.lat]).addTo(map));
   }
 }
 
@@ -665,11 +729,9 @@ function setupMapLayers() {
     const hit = map.queryRenderedFeatures(event.point, { layers: ['camera-points', 'camera-clusters'] });
     if (!hit.length) closeMapPreview();
   });
-  map.on('sourcedata', (event) => {
-    if (event.sourceId === 'cameras' && event.isSourceLoaded) syncClusterMarkers();
-  });
-  map.on('moveend', syncClusterMarkers);
-  map.on('idle', syncClusterMarkers);
+  map.on('render', scheduleClusterSync);
+  map.on('moveend', () => syncClusterMarkers(false));
+  map.on('idle', () => syncClusterMarkers(false));
   mapSourceReady = true;
   renderMapMarkers();
 }
@@ -1403,6 +1465,21 @@ grid.addEventListener('click', (event) => {
     else startGridVideo(id, 'manual');
     return;
   }
+  const retry = event.target.closest('[data-retry-image]');
+  if (retry) {
+    event.preventDefault();
+    event.stopPropagation();
+    const id = retry.dataset.retryImage;
+    const camera = cameraById(id);
+    const cardEl = retry.closest('.camera-card');
+    const img = cardEl?.querySelector('.image-shell img');
+    if (camera && cardEl && img) {
+      retry.textContent = 'Retrying…';
+      retry.disabled = true;
+      img.src = imageUrl(camera, 480, true, true);
+    }
+    return;
+  }
   const pin = event.target.closest('[data-pin-camera]');
   if (pin) {
     event.preventDefault();
@@ -1570,8 +1647,9 @@ document.addEventListener('visibilitychange', () => {
 setInterval(() => {
   if (document.hidden || view !== 'grid') return;
   for (const id of visibleCards) {
+    if (gridPlayers.has(id)) continue;
     const cardEl = grid.querySelector(`.camera-card[data-camera-id="${CSS.escape(id)}"]`);
-    const img = cardEl?.querySelector('.image-shell img:not([hidden])');
+    const img = cardEl?.querySelector('.image-shell img');
     const camera = cameraById(id);
     if (img && camera) img.src = imageUrl(camera, 480, true);
   }

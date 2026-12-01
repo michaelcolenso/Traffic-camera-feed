@@ -634,6 +634,14 @@ main {
   outline-offset: -2px;
 }
 
+.camera-card.is-pinned {
+  border-color: rgba(232, 156, 49, 0.55);
+}
+
+.camera-card.is-offline {
+  border-color: rgba(242, 100, 100, 0.45);
+}
+
 .camera-card.is-live {
   border-color: var(--live);
 }
@@ -657,6 +665,35 @@ main {
   position: absolute;
   inset: 0;
   background: #000;
+}
+
+.offline-plate {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 0.75rem;
+  background: var(--surface);
+  color: var(--ink-muted);
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  text-align: center;
+}
+
+.offline-plate strong {
+  color: var(--error);
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.offline-retry {
+  position: relative;
+  z-index: 5;
 }
 
 .card-copy {
