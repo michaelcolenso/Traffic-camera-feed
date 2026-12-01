@@ -217,9 +217,10 @@ async function getCamerasWithFallback(): Promise<Camera[]> {
 function card(camera: Camera, index: number): string {
   const img = `/api/image?path=${encodeURIComponent(camera.imagePath)}&w=480`;
   const liveControl = camera.videoUrl
-    ? `<button class="grid-play" type="button" data-grid-play="${esc(camera.id)}" aria-label="Play live video for ${esc(camera.label)}"><span class="play-icon">▶</span><span class="play-label">Play live</span></button>`
+    ? `<button class="grid-play" type="button" data-grid-play="${esc(camera.id)}" aria-label="Play live video for ${esc(camera.label)}"><span class="play-icon" aria-hidden="true">▶</span><span class="play-label">Live</span></button>`
     : '';
-  return `<article class="camera-card" data-camera-id="${esc(camera.id)}"><div class="image-shell"><button class="camera-image-open" type="button" data-camera="${esc(camera.id)}" aria-label="View ${esc(camera.label)}"><img src="${img}" alt="${esc(camera.label)}" width="480" height="270" ${index === 0 ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async"></button>${liveControl}<span class="live-badge" hidden>LIVE</span></div><button class="camera-open" type="button" data-camera="${esc(camera.id)}" aria-label="View ${esc(camera.label)}"><div class="card-copy"><h2>${esc(camera.label)}</h2><span>${camera.videoUrl ? 'Live' : 'Snapshot'}</span></div></button></article>`;
+  const statusDot = camera.videoUrl ? '<i class="card-dot is-stream" aria-hidden="true"></i>' : '<i class="card-dot" aria-hidden="true"></i>';
+  return `<article class="camera-card" data-camera-id="${esc(camera.id)}"><div class="image-shell"><img src="${img}" alt="" width="480" height="270" ${index === 0 ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async">${liveControl}<span class="live-badge" hidden>LIVE</span></div><div class="card-copy"><h2><button class="camera-image-open" type="button" data-camera="${esc(camera.id)}">${esc(camera.label)}</button></h2><span class="card-meta">${statusDot}${camera.videoUrl ? 'Stream' : 'Still'}</span></div></article>`;
 }
 
 const INITIAL_COLLECTIONS: Array<[string, string]> = [
@@ -242,48 +243,52 @@ function initialCollectionButtons(cameras: Camera[]): string {
   const chips = INITIAL_COLLECTIONS.flatMap(([id, label]) => {
     const count = initialCollectionCount(cameras, id);
     if (!count && !['live', 'recent', 'issues'].includes(id)) return [];
-    return [`<button class="chip" data-collection="${id}" aria-pressed="false">${esc(label)} <span>${count}</span></button>`];
+    return [`<button class="chip" type="button" data-collection="${id}" aria-pressed="false">${esc(label)} <span>${count}</span></button>`];
   }).join('');
-  return `${chips}<button class="chip live-grid-toggle" data-live-grid aria-pressed="false" title="Autoplay up to 4 visible live cameras, muted">▶ Live Grid</button>`;
+  return `${chips}<button class="chip live-grid-toggle" type="button" data-live-grid aria-pressed="false" title="Autoplay up to 4 visible live cameras, muted"><i class="rec-dot" aria-hidden="true"></i>Live Grid</button>`;
 }
 
 function page(cameras: Camera[]): Response {
   const first = cameras.slice(0, 6);
+  const liveCount = cameras.filter((camera) => Boolean(camera.videoUrl)).length;
   // Keep the critical HTML small: bootstrap only the viewport cameras. The full
   // catalog is fetched after first paint and upgrades window.__CAMERAS__ in place.
   const bootstrap = JSON.stringify(first).replace(/</g, '\\u003c');
   const html = `<!doctype html><html lang="en"><head>
     <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-    <meta name="theme-color" content="#020617">
+    <meta name="theme-color" content="#0a0a0c">
     <title>Seattle Traffic Watch</title>
     <meta name="description" content="Fast, filterable Seattle traffic camera snapshots and live feeds.">
     <link rel="stylesheet" href="/benchmark.css">
     <link rel="stylesheet" href="/evidence.css">
   </head><body>
     <header class="topbar">
-      <div class="brand"><p class="eyebrow">Seattle traffic telemetry</p><h1>Seattle Traffic Watch</h1><p id="status-line" class="sub">${cameras.length} cameras · ArcGIS source</p></div>
+      <div class="brand">
+        <div class="brand-line"><h1>Seattle Traffic Watch</h1><span class="brand-tag">SDOT</span></div>
+        <p id="status-line" class="sub">${cameras.length} cameras · ${liveCount} streams · ArcGIS source</p>
+      </div>
       <div class="header-actions">
-        <label class="search-wrap"><span class="sr-only">Search cameras</span><input id="search" type="search" placeholder="Search intersection, corridor, URL, or coordinate" autocomplete="off"></label>
-        <div class="view-toggle" aria-label="View mode"><button id="grid-view" class="active" aria-pressed="true">Grid</button><button id="map-view" aria-pressed="false">Map</button></div>
-        <button id="settings-toggle" class="icon-button" aria-expanded="false" aria-controls="settings">Settings</button>
+        <label class="search-wrap"><span class="sr-only">Search cameras</span><input id="search" type="search" placeholder="Filter intersection, corridor, or coordinate (/)" autocomplete="off"></label>
+        <div class="view-toggle" role="group" aria-label="View mode"><button id="grid-view" type="button" class="active" aria-pressed="true">Grid</button><button id="map-view" type="button" aria-pressed="false">Map</button></div>
+        <button id="settings-toggle" type="button" class="icon-button" aria-expanded="false" aria-controls="settings">Settings</button>
       </div>
     </header>
-    <section id="settings" class="settings" hidden>
-      <div><strong>Data source</strong><p>Switch feeds or use an ArcGIS FeatureServer endpoint.</p></div>
-      <button id="source-arcgis" class="chip active">ArcGIS</button><button id="source-sdot" class="chip">SDOT Socrata</button>
+    <section id="settings" class="settings" aria-label="Data source settings" hidden>
+      <div class="settings-copy"><strong>Data source</strong><p>Switch camera catalogs or point at an ArcGIS FeatureServer endpoint.</p></div>
+      <div class="settings-sources" role="group" aria-label="Catalog provider"><button id="source-arcgis" type="button" class="chip active" aria-pressed="true">ArcGIS</button><button id="source-sdot" type="button" class="chip" aria-pressed="false">SDOT Socrata</button></div>
       <input id="arcgis-url" type="url" value="${esc(DEFAULT_FEATURE_SERVICE)}" aria-label="ArcGIS FeatureServer URL">
-      <button id="apply-source" class="chip accent">Apply</button><button id="restore-source" class="chip">Restore default</button>
+      <div class="settings-actions"><button id="apply-source" type="button" class="chip accent">Apply source</button><button id="restore-source" type="button" class="chip">Restore default</button></div>
       <p id="source-error" class="error" role="alert"></p>
     </section>
-    <section id="pulse" class="pulse" aria-label="Seattle Pulse"><div class="pulse-loading"><div><p class="eyebrow">Seattle Pulse</p><strong>Reading the city…</strong></div><span>Ranking recent camera changes</span></div></section>
-    <section class="toolbar">
+    <section id="pulse" class="pulse" aria-label="Seattle Pulse"><div class="pulse-bar pulse-loading"><div class="pulse-summary"><span class="pulse-kicker">Pulse</span><strong>Checking city activity…</strong></div><div class="pulse-controls"><button id="pulse-refresh" type="button" class="chip">Refresh</button></div></div></section>
+    <section class="toolbar" aria-label="Camera filters">
       <div id="collections" class="collections" aria-label="Camera collections">${initialCollectionButtons(cameras)}</div>
-      <div class="toolbar-row"><p id="visible-count">${cameras.length} visible / ${cameras.length} total</p><div class="match-toggle"><button id="match-all" class="active" aria-pressed="true">Match all</button><button id="match-any" aria-pressed="false">Match any</button></div><button id="diagnostics-toggle" class="chip">Diagnostics · 0 issues</button></div>
+      <div class="toolbar-row"><p id="visible-count">${cameras.length} visible / ${cameras.length} total</p><div class="toolbar-tools"><div class="match-toggle" role="group" aria-label="Filter match mode"><button id="match-all" type="button" class="active" aria-pressed="true">Match all</button><button id="match-any" type="button" aria-pressed="false">Match any</button></div><button id="diagnostics-toggle" type="button" class="chip" aria-expanded="false" aria-controls="diagnostics">Diagnostics · 0 issues</button></div></div>
       <div id="diagnostics" class="diagnostics" hidden></div>
     </section>
-    <main id="main"><div id="grid" class="grid">${first.map(card).join('')}</div><div id="map" class="map-shell" hidden></div><div id="empty" class="empty" hidden>No cameras match the selected filters.</div><div id="sentinel" aria-hidden="true"></div></main>
-    <dialog id="modal"><button id="close" class="modal-close" aria-label="Close">×</button><div id="modal-body"></div></dialog>
-    <nav class="mobile-dock" aria-label="Primary navigation"><button data-mobile-view="grid" class="active">Grid</button><button data-mobile-view="map">Map</button><button id="mobile-settings">Source</button></nav>
+    <main id="main"><div id="grid" class="grid">${first.map(card).join('')}</div><div id="map" class="map-shell" hidden></div><div id="empty" class="empty" role="status" hidden></div><div id="sentinel" aria-hidden="true"></div></main>
+    <dialog id="modal" aria-labelledby="focus-title"><button id="close" type="button" class="modal-close" aria-label="Close camera focus">×</button><div id="modal-body"></div></dialog>
+    <nav class="mobile-dock" aria-label="Primary navigation"><button type="button" data-mobile-view="grid" class="active" aria-pressed="true">Grid</button><button type="button" data-mobile-view="map" aria-pressed="false">Map</button><button id="mobile-settings" type="button" aria-expanded="false" aria-controls="settings">Source</button></nav>
     <script>window.__CAMERAS__=${bootstrap};window.__CAMERA_COUNT__=${cameras.length};window.__DEFAULT_ARCGIS__=${JSON.stringify(DEFAULT_FEATURE_SERVICE)}</script><script type="module" src="/benchmark.js"></script>
   </body></html>`;
   return new Response(html, { headers: {
