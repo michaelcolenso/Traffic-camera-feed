@@ -6,6 +6,12 @@ import { cloudflare } from '@cloudflare/vite-plugin';
 
 export default defineConfig({
   base: '/',
+  // The production worker serves its UI from prototype/vanilla/public (see
+  // wrangler.jsonc). After any `vite build`, @cloudflare/vite-plugin redirects
+  // `wrangler deploy` to dist/, whose assets come from publicDir — so point
+  // publicDir at the same directory or every build-then-deploy path (Workers
+  // Builds, `npm run deploy`) ships a site with no benchmark.css/js.
+  publicDir: 'prototype/vanilla/public',
   plugins: [react(), tailwindcss(), cloudflare()],
   resolve: {
     alias: {
