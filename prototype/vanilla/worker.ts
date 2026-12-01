@@ -223,7 +223,7 @@ function card(camera: Camera, index: number): string {
     : '';
   const statusDot = camera.videoUrl ? '<i class="card-dot is-stream" aria-hidden="true"></i>' : '<i class="card-dot" aria-hidden="true"></i>';
   const pinControl = `<button class="card-pin" type="button" data-pin-camera="${esc(camera.id)}" aria-pressed="false" aria-label="Pin ${esc(camera.label)}" title="Pin camera">☆</button>`;
-  return `<article class="camera-card" data-camera-id="${esc(camera.id)}"><div class="image-shell"><img src="${img}" alt="" width="480" height="270" ${index === 0 ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async">${liveControl}<span class="live-badge" hidden>LIVE</span></div><div class="card-copy"><h2><button class="camera-image-open" type="button" data-camera="${esc(camera.id)}">${esc(camera.label)}</button></h2><span class="card-meta">${statusDot}${camera.videoUrl ? 'Stream' : 'Still'}</span>${pinControl}</div></article>`;
+  return `<article class="camera-card" data-camera-id="${esc(camera.id)}"><div class="image-shell"><img src="${img}" alt="" width="480" height="270" ${index === 0 ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async">${liveControl}<span class="live-badge" hidden>LIVE</span></div><div class="card-copy"><h2><button class="camera-image-open" type="button" data-camera="${esc(camera.id)}">${esc(camera.label)}</button></h2><span class="card-meta">${statusDot}<span class="card-meta-text">${camera.videoUrl ? 'Stream' : 'Still'}</span></span>${pinControl}</div></article>`;
 }
 
 const INITIAL_COLLECTIONS: Array<[string, string]> = [
@@ -253,6 +253,9 @@ function initialCollectionButtons(cameras: Camera[]): string {
 function page(cameras: Camera[]): Response {
   const first = cameras.slice(0, 6);
   const liveCount = cameras.filter((camera) => Boolean(camera.videoUrl)).length;
+  const lcpPreload = first[0]
+    ? `<link rel="preload" as="image" href="/api/image?path=${encodeURIComponent(first[0].imagePath)}&w=480" fetchpriority="high">`
+    : '';
   // Keep the critical HTML small: bootstrap only the viewport cameras. The full
   // catalog is fetched after first paint and upgrades window.__CAMERAS__ in place.
   const bootstrap = JSON.stringify(first).replace(/</g, '\\u003c');
@@ -261,20 +264,31 @@ function page(cameras: Camera[]): Response {
     <meta name="theme-color" content="#0a0a0c">
     <title>Seattle Traffic Watch</title>
     <meta name="description" content="Fast, filterable Seattle traffic camera snapshots and live feeds.">
+    ${lcpPreload}
     <link rel="stylesheet" href="/benchmark.css">
     <link rel="stylesheet" href="/evidence.css">
   </head><body>
     <header class="topbar">
       <div class="brand">
-        <div class="brand-line"><h1>Seattle Traffic Watch</h1><span class="brand-tag">SDOT</span></div>
+        <div class="brand-line"><h1>Seattle Traffic Watch</h1><span class="brand-tag">SDOT</span><time id="wall-clock" class="wall-clock" hidden></time></div>
         <p id="status-line" class="sub">${cameras.length} cameras · ${liveCount} streams · ArcGIS source</p>
       </div>
       <div class="header-actions">
         <label class="search-wrap"><span class="sr-only">Search cameras</span><input id="search" type="search" placeholder="Filter intersection, corridor, or coordinate (/)" autocomplete="off"><button id="search-clear" type="button" class="search-clear" aria-label="Clear search" hidden>×</button></label>
-        <div class="view-toggle" role="group" aria-label="View mode"><button id="grid-view" type="button" class="active" aria-pressed="true">Grid</button><button id="map-view" type="button" aria-pressed="false">Map</button></div>
+        <div class="view-toggle" role="group" aria-label="View mode"><button id="grid-view" type="button" class="active" aria-pressed="true">Grid</button><button id="wall-view" type="button" aria-pressed="false" title="Dense monitor wall (W)">Wall</button><button id="map-view" type="button" aria-pressed="false">Map</button></div>
+        <div id="wall-controls" class="wall-controls" hidden>
+          <div class="density-toggle" role="group" aria-label="Wall tile density"><button type="button" data-wall-density="s" aria-pressed="false" title="Compact tiles ([)">S</button><button type="button" data-wall-density="m" class="active" aria-pressed="true" title="Standard wall tiles">M</button><button type="button" data-wall-density="l" aria-pressed="false" title="Large tiles (])">L</button></div>
+          <button id="theater-toggle" type="button" class="icon-button" aria-pressed="false" title="Fullscreen theater wall (F)">Theater</button>
+        </div>
         <button id="settings-toggle" type="button" class="icon-button" aria-expanded="false" aria-controls="settings">Settings</button>
       </div>
     </header>
+    <div id="theater-hud" class="theater-hud" role="toolbar" aria-label="Theater controls" hidden>
+      <time id="theater-clock" class="wall-clock"></time>
+      <div class="density-toggle" role="group" aria-label="Theater tile density"><button type="button" data-wall-density="s" aria-pressed="false">S</button><button type="button" data-wall-density="m" class="active" aria-pressed="true">M</button><button type="button" data-wall-density="l" aria-pressed="false">L</button></div>
+      <button id="theater-live-grid" type="button" class="chip" aria-pressed="false"><i class="rec-dot" aria-hidden="true"></i>Live Grid</button>
+      <button id="exit-theater" type="button" class="chip accent">Exit Theater</button>
+    </div>
     <section id="settings" class="settings" aria-label="Data source and diagnostics" hidden>
       <div class="settings-source-row">
         <div class="settings-copy"><strong>Data source</strong><p>Switch camera catalogs or point at an ArcGIS FeatureServer endpoint.</p></div>
@@ -292,7 +306,7 @@ function page(cameras: Camera[]): Response {
     </section>
     <main id="main"><div id="grid" class="grid">${first.map(card).join('')}</div><div id="map" class="map-shell" hidden></div><div id="empty" class="empty" role="status" hidden></div><div id="sentinel" aria-hidden="true"></div></main>
     <dialog id="modal" aria-labelledby="focus-title"><button id="close" type="button" class="modal-close" aria-label="Close camera focus">×</button><div id="modal-body"></div></dialog>
-    <nav class="mobile-dock" aria-label="Primary navigation"><button type="button" data-mobile-view="grid" class="active" aria-pressed="true">Grid</button><button type="button" data-mobile-view="map" aria-pressed="false">Map</button><button id="mobile-settings" type="button" aria-expanded="false" aria-controls="settings">Source</button></nav>
+    <nav class="mobile-dock" aria-label="Primary navigation"><button type="button" data-mobile-view="grid" class="active" aria-pressed="true">Grid</button><button type="button" data-mobile-view="wall" aria-pressed="false">Wall</button><button type="button" data-mobile-view="map" aria-pressed="false">Map</button><button id="mobile-settings" type="button" aria-expanded="false" aria-controls="settings">Source</button></nav>
     <script>window.__CAMERAS__=${bootstrap};window.__CAMERA_COUNT__=${cameras.length};window.__DEFAULT_ARCGIS__=${JSON.stringify(DEFAULT_FEATURE_SERVICE)}</script><script type="module" src="/benchmark.js"></script>
   </body></html>`;
   return new Response(html, { headers: {

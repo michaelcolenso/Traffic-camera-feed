@@ -1463,6 +1463,286 @@ dialog::backdrop {
   }
 }
 
+/* Wall & Theater Mode (edge-to-edge operator monitor wall) */
+.wall-clock {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+
+.wall-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.density-toggle {
+  display: inline-flex;
+  border: 1px solid var(--rule-strong);
+  background: var(--surface);
+  border-radius: var(--r-1);
+  overflow: hidden;
+}
+
+.density-toggle button {
+  border: 0;
+  background: transparent;
+  color: var(--ink-muted);
+  padding: 0.36rem 0.52rem;
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.density-toggle button + button {
+  border-left: 1px solid var(--rule);
+}
+
+.density-toggle button:hover {
+  color: var(--ink);
+  background: var(--surface-2);
+}
+
+.density-toggle button.active {
+  background: var(--ink);
+  color: var(--ground);
+}
+
+body.is-wall {
+  --wall-tile: 236px;
+}
+
+body.is-wall[data-wall-density="s"] { --wall-tile: 176px; }
+body.is-wall[data-wall-density="m"] { --wall-tile: 236px; }
+body.is-wall[data-wall-density="l"] { --wall-tile: 340px; }
+
+body.is-wall .topbar {
+  min-height: 2.75rem;
+  padding: 0.3rem 0.75rem;
+}
+
+body.is-wall .brand .sub,
+body.is-wall .pulse,
+body.is-wall .toolbar-row {
+  display: none;
+}
+
+body.is-wall .collections {
+  min-height: 2rem;
+  padding: 0.15rem 0.6rem;
+  gap: 0.2rem;
+}
+
+body.is-wall .collections .chip {
+  padding: 0.22rem 0.45rem;
+  font-family: var(--mono);
+  font-size: 0.6875rem;
+}
+
+body.is-wall main {
+  padding: 2px;
+}
+
+body.is-wall .grid {
+  grid-template-columns: repeat(auto-fill, minmax(var(--wall-tile), 1fr));
+  gap: 2px;
+}
+
+body.is-wall .camera-card {
+  border: 0;
+  border-radius: 0;
+  background: #000;
+  cursor: pointer;
+}
+
+body.is-wall .camera-card:hover {
+  outline: 1px solid var(--ink);
+  outline-offset: -1px;
+  z-index: 2;
+}
+
+body.is-wall .camera-card.is-pinned {
+  outline: 1px solid var(--warn);
+  outline-offset: -1px;
+}
+
+body.is-wall .camera-card.is-live {
+  outline: 2px solid var(--live);
+  outline-offset: -2px;
+  z-index: 2;
+}
+
+/* Burn camera title + status into frame as OSD scrim instead of separate caption row */
+body.is-wall .card-copy {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 3;
+  padding: 0.9rem 0.45rem 0.3rem;
+  border-top: 0;
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.88) 58%);
+  pointer-events: none;
+}
+
+body.is-wall .card-copy h2 {
+  font-size: 0.75rem;
+  font-weight: 500;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.95);
+}
+
+body.is-wall .camera-image-open {
+  pointer-events: auto;
+}
+
+body.is-wall .card-meta {
+  font-size: 0.6875rem;
+  color: var(--ink-2);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.95);
+}
+
+body.is-wall .card-meta:not(.is-changed) .card-meta-text {
+  display: none;
+}
+
+body.is-wall .card-pin {
+  pointer-events: auto;
+  width: 1.4rem;
+  height: 1.4rem;
+  font-size: 0.75rem;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+body.is-wall .camera-card:hover .card-pin,
+body.is-wall .camera-card:focus-within .card-pin,
+body.is-wall .card-pin.is-pinned {
+  opacity: 1;
+}
+
+/* Keep wall frames clean: reveal Play control on hover/focus or while live */
+body.is-wall .grid-play {
+  left: 0.3rem;
+  top: 0.3rem;
+  bottom: auto;
+  padding: 0.2rem 0.42rem;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+body.is-wall .camera-card:hover .grid-play,
+body.is-wall .camera-card:focus-within .grid-play,
+body.is-wall .camera-card.is-live .grid-play {
+  opacity: 1;
+}
+
+body.is-wall .live-badge {
+  right: 0.3rem;
+  top: 0.3rem;
+  padding: 0.12rem 0.35rem;
+}
+
+@media (hover: none) {
+  body.is-wall .grid-play { opacity: 0.9; }
+}
+
+/* Theater Mode: 100% pure camera wall + translucent auto-dim floating exit bar */
+body.is-theater {
+  padding-bottom: 0;
+  background: #000;
+}
+
+body.is-theater .topbar,
+body.is-theater .settings,
+body.is-theater .pulse,
+body.is-theater .toolbar,
+body.is-theater .mobile-dock {
+  display: none !important;
+}
+
+.theater-hud {
+  position: fixed;
+  top: 0.55rem;
+  right: 0.55rem;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--r-1);
+  background: rgba(10, 10, 12, 0.92);
+  opacity: 0.32;
+  transition: opacity 160ms ease;
+}
+
+.theater-hud:hover,
+.theater-hud:focus-within {
+  opacity: 1;
+}
+
+.theater-hud .wall-clock {
+  padding: 0 0.25rem;
+}
+
+#theater-live-grid.active {
+  border-color: var(--live);
+  background: var(--live-bg);
+  color: var(--ink);
+}
+
+#theater-live-grid.active .rec-dot {
+  background: var(--live);
+}
+
+@media (hover: none) {
+  .theater-hud { opacity: 0.92; }
+}
+
+@media (max-width: 640px) {
+  body.is-wall .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+  }
+  body.is-wall .search-wrap {
+    flex: 1;
+    min-width: 0;
+  }
+  body.is-wall .wall-controls {
+    flex-shrink: 0;
+  }
+  body.is-wall .density-toggle {
+    display: none;
+  }
+  body.is-wall #theater-toggle {
+    min-height: 44px;
+    padding: 0.4rem 0.65rem;
+  }
+  body.is-wall .grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 2px;
+  }
+  body.is-wall .card-meta {
+    display: none;
+  }
+  body.is-wall .grid-play {
+    min-height: 28px;
+    padding: 0.2rem 0.4rem;
+  }
+  .theater-hud {
+    left: 0.5rem;
+    right: 0.5rem;
+    top: max(0.5rem, env(safe-area-inset-top));
+    justify-content: space-between;
+  }
+  .theater-hud .density-toggle { display: none; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

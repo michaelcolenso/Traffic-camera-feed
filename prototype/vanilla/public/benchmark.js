@@ -1,5 +1,7 @@
 const DEFAULT_ARCGIS = window.__DEFAULT_ARCGIS__;
 const PIN_STORAGE_KEY = 'stw:pinned:v1';
+const WALL_DENSITY_KEY = 'stw:wall-density:v1';
+const PACIFIC_TZ = 'America/Los_Angeles';
 let cameras = window.__CAMERAS__ || [];
 const bootstrapCameraCount = Number(window.__CAMERA_COUNT__ || cameras.length);
 let catalogReady = cameras.length >= bootstrapCameraCount;
@@ -8,6 +10,9 @@ let visible = matchMedia('(min-width:768px)').matches ? 16 : 6;
 let source = 'arcgis';
 let featureService = DEFAULT_ARCGIS;
 let view = 'grid';
+let wallDensity = loadWallDensity();
+let theaterActive = false;
+let wallClockTimer = null;
 let collectionMode = 'all';
 let activeCollections = [];
 let focusedId = null;
@@ -35,6 +40,38 @@ let activePulseEventId = null;
 let pulseExpanded = false;
 let focusOpener = null;
 const PULSE_REFRESH_MS = 60000;
+
+function loadWallDensity() {
+  try {
+    const val = localStorage.getItem(WALL_DENSITY_KEY);
+    return val === 's' || val === 'm' || val === 'l' ? val : 'm';
+  } catch {
+    return 'm';
+  }
+}
+function saveWallDensity(val) {
+  try { localStorage.setItem(WALL_DENSITY_KEY, val); } catch {}
+}
+function isTileView() { return view === 'grid' || view === 'wall'; }
+function initialVisibleCount() {
+  const desktop = matchMedia('(min-width:768px)').matches;
+  if (view === 'wall') return desktop ? (wallDensity === 's' ? 48 : 36) : 16;
+  return desktop ? 16 : 6;
+}
+function formatPacificClock() {
+  const now = new Date();
+  const time = now.toLocaleTimeString('en-US', {
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    timeZone: PACIFIC_TZ,
+  });
+  const zone = new Intl.DateTimeFormat('en-US', { timeZone: PACIFIC_TZ, timeZoneName: 'short' })
+    .formatToParts(now)
+    .find((part) => part.type === 'timeZoneName')?.value || 'PT';
+  return `${time} ${zone}`;
+}
 
 function loadPinned() {
   try {
@@ -223,7 +260,7 @@ function refilter() {
   } else if (pinnedIds.size > 0) {
     filtered.sort((a, b) => (pinnedIds.has(b.id) ? 1 : 0) - (pinnedIds.has(a.id) ? 1 : 0));
   }
-  visible = matchMedia('(min-width:768px)').matches ? 16 : 6;
+  visible = initialVisibleCount();
   stopAllGridVideo();
   renderGrid(true);
   renderCollections();
@@ -231,7 +268,7 @@ function refilter() {
   updateCounts();
   updateUrl();
   if (view === 'map') renderMapMarkers();
-  if (liveGridEnabled && view === 'grid') queueMicrotask(syncLiveGrid);
+  if (liveGridEnabled && isTileView()) queueMicrotask(syncLiveGrid);
 }
 
 function observationMeta(camera) {
@@ -243,7 +280,7 @@ function observationMeta(camera) {
 function cardMetaHtml(camera) {
   const meta = observationMeta(camera);
   const dot = `<i class="card-dot ${camera.videoUrl ? 'is-stream' : ''}" aria-hidden="true"></i>`;
-  return { html: `${dot}${escapeHtml(meta.text)}`, meta };
+  return { html: `${dot}<span class="card-meta-text">${escapeHtml(meta.text)}</span>`, meta };
 }
 function card(camera, index) {
   const liveControl = camera.videoUrl
@@ -321,7 +358,7 @@ const cardObserver = new IntersectionObserver((entries) => {
       if (player?.mode === 'manual') stopGridVideo(id);
     }
   }
-  if (liveGridEnabled && view === 'grid') syncLiveGrid();
+  if (liveGridEnabled && isTileView()) syncLiveGrid();
 }, { threshold: [0, 0.05, 0.25, 0.6], rootMargin: '480px 0px' });
 
 function observeCards(root = grid) {
@@ -439,7 +476,7 @@ function updateUrl() {
   if (activeCollections.length) params.set('collections', activeCollections.join(','));
   if (collectionMode === 'any') params.set('filterMode', 'any');
   if (focusedId) params.set('camera', focusedId);
-  if (view === 'map') params.set('view', 'map');
+  if (view === 'map' || view === 'wall') params.set('view', view);
   history.replaceState(null, '', `${location.pathname}${params.size ? `?${params}` : ''}`);
 }
 function hydrateUrl() {
@@ -449,7 +486,69 @@ function hydrateUrl() {
   activeCollections = (params.get('collections') || '').split(',').filter((id) => COLLECTIONS.some(([known]) => known === id));
   collectionMode = params.get('filterMode') === 'any' ? 'any' : 'all';
   focusedId = params.get('camera');
-  view = params.get('view') === 'map' ? 'map' : 'grid';
+  const v = params.get('view');
+  view = v === 'map' ? 'map' : v === 'wall' ? 'wall' : 'grid';
+}
+
+function updateWallClock() {
+  const text = formatPacificClock();
+  const c1 = $('#wall-clock');
+  const c2 = $('#theater-clock');
+  if (c1) c1.textContent = text;
+  if (c2) c2.textContent = text;
+}
+function syncWallClock() {
+  const shouldRun = view === 'wall' && !document.hidden;
+  const clockEl = $('#wall-clock');
+  if (clockEl) clockEl.hidden = view !== 'wall';
+  if (shouldRun) {
+    updateWallClock();
+    if (!wallClockTimer) wallClockTimer = setInterval(updateWallClock, 1000);
+  } else if (wallClockTimer) {
+    clearInterval(wallClockTimer);
+    wallClockTimer = null;
+  }
+}
+
+function setWallDensity(next) {
+  if (next !== 's' && next !== 'm' && next !== 'l') return;
+  wallDensity = next;
+  saveWallDensity(next);
+  document.body.dataset.wallDensity = next;
+  document.querySelectorAll('[data-wall-density]').forEach((btn) => {
+    const active = btn.dataset.wallDensity === next;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  });
+  if (view === 'wall') {
+    const target = initialVisibleCount();
+    if (visible < target) {
+      visible = target;
+      renderGrid(false);
+    }
+  }
+}
+
+function setTheater(active, toggleFullscreen = true) {
+  if (active && view !== 'wall') setView('wall');
+  theaterActive = Boolean(active);
+  document.body.classList.toggle('is-theater', theaterActive);
+  const hud = $('#theater-hud');
+  if (hud) hud.hidden = !theaterActive;
+  const toggleBtn = $('#theater-toggle');
+  if (toggleBtn) {
+    toggleBtn.setAttribute('aria-pressed', String(theaterActive));
+    toggleBtn.classList.toggle('active', theaterActive);
+  }
+  if (theaterActive) {
+    setSettingsOpen(false);
+    updateWallClock();
+    if (toggleFullscreen && !document.fullscreenElement) {
+      document.documentElement.requestFullscreen?.().catch(() => {});
+    }
+  } else if (toggleFullscreen && document.fullscreenElement) {
+    document.exitFullscreen?.().catch(() => {});
+  }
 }
 
 async function loadCameras(force = false) {
@@ -468,9 +567,9 @@ async function loadCameras(force = false) {
     window.__CAMERAS__ = next;
     catalogReady = true;
     lastSync = Date.now();
-    if (upgradingBootstrap && !search.value && !activeCollections.length && !pinnedIds.size && view === 'grid') {
+    if (upgradingBootstrap && !search.value && !activeCollections.length && !pinnedIds.size && isTileView()) {
       filtered = cameras;
-      visible = matchMedia('(min-width:768px)').matches ? 16 : 6;
+      visible = initialVisibleCount();
       renderGrid(false);
       renderCollections();
       updateCounts();
@@ -485,17 +584,36 @@ async function loadCameras(force = false) {
 }
 
 function setView(next) {
+  if (next !== 'grid' && next !== 'wall' && next !== 'map') return;
+  if (next !== 'wall' && theaterActive) setTheater(false, true);
   view = next;
   const isMap = view === 'map';
+  const isWall = view === 'wall';
   if (isMap) stopAllGridVideo();
+  document.body.classList.toggle('is-wall', isWall);
+  document.body.dataset.wallDensity = wallDensity;
+  const wallControls = $('#wall-controls');
+  if (wallControls) wallControls.hidden = !isWall;
+  syncWallClock();
+
+  if (isWall) {
+    const minWall = initialVisibleCount();
+    if (visible < minWall && filtered.length > visible) {
+      visible = minWall;
+      renderGrid(false);
+    }
+  }
+
   grid.hidden = isMap;
   sentinel.hidden = isMap || visible >= filtered.length;
   mapEl.hidden = !isMap;
   renderEmptyState();
-  $('#grid-view').classList.toggle('active', !isMap);
-  $('#grid-view').setAttribute('aria-pressed', String(!isMap));
-  $('#map-view').classList.toggle('active', isMap);
-  $('#map-view').setAttribute('aria-pressed', String(isMap));
+  $('#grid-view')?.classList.toggle('active', view === 'grid');
+  $('#grid-view')?.setAttribute('aria-pressed', String(view === 'grid'));
+  $('#wall-view')?.classList.toggle('active', isWall);
+  $('#wall-view')?.setAttribute('aria-pressed', String(isWall));
+  $('#map-view')?.classList.toggle('active', isMap);
+  $('#map-view')?.setAttribute('aria-pressed', String(isMap));
   document.querySelectorAll('[data-mobile-view]').forEach((button) => {
     const active = button.dataset.mobileView === view;
     button.classList.toggle('active', active);
@@ -1026,6 +1144,12 @@ function setLiveGrid(enabled) {
   } else {
     queueMicrotask(syncLiveGrid);
     requestAnimationFrame(syncLiveGrid);
+  }
+  const theaterLive = $('#theater-live-grid');
+  if (theaterLive) {
+    theaterLive.classList.toggle('active', liveGridEnabled);
+    theaterLive.setAttribute('aria-pressed', String(liveGridEnabled));
+    theaterLive.innerHTML = `<i class="rec-dot" aria-hidden="true"></i>${liveGridEnabled ? 'Live Grid on' : 'Live Grid'}`;
   }
   renderCollections();
 }
@@ -1575,9 +1699,23 @@ document.addEventListener('keydown', (event) => {
     event.preventDefault();
     search.focus();
     search.select();
+  } else if (!inInput && !event.metaKey && !event.ctrlKey && event.key.toLowerCase() === 'w') {
+    event.preventDefault();
+    setView(view === 'wall' ? 'grid' : 'wall');
+  } else if (!inInput && !event.metaKey && !event.ctrlKey && event.key.toLowerCase() === 'f') {
+    event.preventDefault();
+    setTheater(!theaterActive, true);
+  } else if (!inInput && view === 'wall' && event.key === '[') {
+    event.preventDefault();
+    setWallDensity(wallDensity === 'l' ? 'm' : 's');
+  } else if (!inInput && view === 'wall' && event.key === ']') {
+    event.preventDefault();
+    setWallDensity(wallDensity === 's' ? 'm' : 'l');
   } else if (event.key === 'Escape' && document.activeElement === search && search.value) {
     search.value = '';
     refilter();
+  } else if (event.key === 'Escape' && theaterActive) {
+    setTheater(false, true);
   } else if (event.key === 'Escape' && view === 'map' && selectedMapCameraId) {
     closeMapPreview();
   }
@@ -1610,8 +1748,16 @@ $('#issue-indicator')?.addEventListener('click', () => {
   refilter();
 });
 $('#grid-view').addEventListener('click', () => setView('grid'));
+$('#wall-view')?.addEventListener('click', () => setView('wall'));
 $('#map-view').addEventListener('click', () => setView('map'));
 document.querySelectorAll('[data-mobile-view]').forEach((button) => button.addEventListener('click', () => setView(button.dataset.mobileView)));
+document.querySelectorAll('[data-wall-density]').forEach((button) => button.addEventListener('click', () => setWallDensity(button.dataset.wallDensity)));
+$('#theater-toggle')?.addEventListener('click', () => setTheater(!theaterActive, true));
+$('#exit-theater')?.addEventListener('click', () => setTheater(false, true));
+$('#theater-live-grid')?.addEventListener('click', () => setLiveGrid(!liveGridEnabled));
+document.addEventListener('fullscreenchange', () => {
+  if (!document.fullscreenElement && theaterActive) setTheater(false, false);
+});
 $('#settings-toggle').addEventListener('click', () => setSettingsOpen(settings.hidden));
 $('#mobile-settings').addEventListener('click', () => setSettingsOpen(settings.hidden, settings.hidden));
 $('#source-arcgis').addEventListener('click', () => { source = 'arcgis'; syncSourceControls(); });
@@ -1628,24 +1774,25 @@ $('#apply-source').addEventListener('click', async () => {
 });
 
 new IntersectionObserver(([entry]) => {
-  if (entry.isIntersecting && view === 'grid' && visible < filtered.length) {
-    visible += 6;
+  if (entry.isIntersecting && isTileView() && visible < filtered.length) {
+    visible += view === 'wall' ? 18 : 6;
     renderGrid();
     if (liveGridEnabled) queueMicrotask(syncLiveGrid);
   }
 }, { rootMargin: '300px 0px' }).observe(sentinel);
 
 document.addEventListener('visibilitychange', () => {
+  syncWallClock();
   if (document.hidden) stopAllGridVideo();
   else {
-    if (liveGridEnabled && view === 'grid') syncLiveGrid();
+    if (liveGridEnabled && isTileView()) syncLiveGrid();
     loadPulse(true);
   }
 });
 
 // Refresh only visible cards on the 30s cadence instead of every scrolled-offscreen DOM image
 setInterval(() => {
-  if (document.hidden || view !== 'grid') return;
+  if (document.hidden || !isTileView()) return;
   for (const id of visibleCards) {
     if (gridPlayers.has(id)) continue;
     const cardEl = grid.querySelector(`.camera-card[data-camera-id="${CSS.escape(id)}"]`);
@@ -1665,6 +1812,7 @@ setInterval(() => {
 hydrateUrl();
 syncCollectionModeUi();
 syncSourceControls();
+setWallDensity(wallDensity);
 const hydratedViewport = hydrateServerGrid();
 if (!hydratedViewport && catalogReady) refilter();
 setView(view);

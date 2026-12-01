@@ -295,6 +295,7 @@
   }
 
   .header-actions { display: block; }
+  body.is-wall .header-actions { display: flex; align-items: center; gap: 0.4rem; }
   .search-wrap { display: block; width: 100%; }
   .phase2-event { max-width: 13.5rem; padding: 0.22rem 0.45rem; }
   .phase2-event-copy span { display: none; }
