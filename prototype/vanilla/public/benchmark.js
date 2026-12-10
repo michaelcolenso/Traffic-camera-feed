@@ -517,6 +517,7 @@ function setSettingsOpen(open, scrollToTop = false) {
     renderDiagnostics();
     if (scrollToTop) scrollTo({ top: 0, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
   }
+  if (view === 'map' && map) requestAnimationFrame(() => map?.resize());
 }
 
 function syncSourceControls() {
@@ -735,10 +736,68 @@ function ensureHlsScript() {
   return hlsScriptPromise;
 }
 
+const SEATTLE_CENTER = [-122.3321, 47.612];
+const SEATTLE_ZOOM = 11.8;
+const OPENFREEMAP_DARK_STYLE = 'https://tiles.openfreemap.org/styles/dark';
+const FALLBACK_RASTER_STYLE = {
+  version: 8,
+  sources: {
+    esriBase: {
+      type: 'raster',
+      tiles: ['https://services.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}'],
+      tileSize: 256,
+      attribution: '© Esri, HERE, Garmin, OpenStreetMap contributors',
+    },
+    esriLabels: {
+      type: 'raster',
+      tiles: ['https://services.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}'],
+      tileSize: 256,
+    },
+  },
+  layers: [
+    { id: 'esri-base', type: 'raster', source: 'esriBase' },
+    { id: 'esri-labels', type: 'raster', source: 'esriLabels' },
+  ],
+};
+let mapEventsBound = false;
+let usedFallbackStyle = false;
+
 function moveMapTo(options) {
   if (!map) return;
   if (prefersReducedMotion()) map.jumpTo(options);
   else map.flyTo(options);
+}
+
+function tuneBasemapContrast() {
+  if (!map) return;
+  const paintOverrides = [
+    ['background', 'background-color', '#14161a'],
+    ['water', 'fill-color', '#090c11'],
+    ['waterway', 'line-color', '#090c11'],
+    ['landuse_park', 'fill-color', '#161d19'],
+    ['building', 'fill-color', '#191c22'],
+    ['building', 'fill-outline-color', '#22262e'],
+    ['highway_motorway_casing', 'line-color', '#525a66'],
+    ['highway_motorway_inner', 'line-color', '#2a303a'],
+    ['highway_major_casing', 'line-color', '#3c424d'],
+    ['highway_major_inner', 'line-color', '#21252c'],
+    ['highway_minor', 'line-color', '#242830'],
+    ['highway_name_motorway', 'text-color', '#a8b3c2'],
+    ['highway_name_motorway', 'text-halo-color', '#0a0a0c'],
+    ['highway_name_motorway', 'text-halo-width', 1.2],
+    ['highway_name_other', 'text-color', '#8e95a3'],
+    ['highway_name_other', 'text-halo-color', '#0a0a0c'],
+    ['water_name', 'text-color', '#5d6b7e'],
+    ['water_name', 'text-halo-color', '#090c11'],
+  ];
+  for (const id of ['place_other', 'place_suburb', 'place_village', 'place_town', 'place_city', 'place_city_large']) {
+    paintOverrides.push([id, 'text-color', '#b4bac6']);
+    paintOverrides.push([id, 'text-halo-color', '#0a0a0c']);
+  }
+  for (const [layerId, prop, value] of paintOverrides) {
+    if (!map.getLayer(layerId)) continue;
+    try { map.setPaintProperty(layerId, prop, value); } catch {}
+  }
 }
 
 function buildCameraGeoJson(list) {
@@ -826,13 +885,15 @@ function syncClusterMarkers(force = false) {
     const clusterId = props.cluster_id;
     if (seen.has(clusterId)) continue;
     seen.add(clusterId);
+    const changedCount = Number(props.changedCount || 0);
     clusters.push({
       clusterId,
       lng: feature.geometry.coordinates[0],
       lat: feature.geometry.coordinates[1],
       count: Number(props.point_count || 0),
       abbreviated: String(props.point_count_abbreviated || props.point_count || 0),
-      hasChanged: Number(props.changedCount || 0) > 0,
+      changedCount,
+      hasChanged: changedCount > 0,
     });
   }
   const signature = clusters.map((c) => `${c.clusterId}:${c.count}:${c.hasChanged ? 1 : 0}`).sort().join('|');
@@ -844,9 +905,11 @@ function syncClusterMarkers(force = false) {
   for (const cluster of clusters) {
     const el = document.createElement('button');
     el.type = 'button';
-    el.className = `map-cluster ${cluster.hasChanged ? 'has-changed' : ''}`;
+    const sizeClass = cluster.count >= 80 ? 'is-lg' : cluster.count >= 25 ? 'is-md' : '';
+    el.className = `map-cluster ${sizeClass} ${cluster.hasChanged ? 'has-changed' : ''}`.trim();
     el.textContent = cluster.abbreviated;
     el.setAttribute('aria-label', `Zoom into cluster of ${cluster.count} cameras`);
+    el.title = `${cluster.count} cameras${cluster.changedCount ? ` (${cluster.changedCount} changed)` : ''} — click to zoom in`;
     el.addEventListener('click', async (event) => {
       event.stopPropagation();
       const src = map.getSource('cameras');
@@ -863,13 +926,14 @@ function syncClusterMarkers(force = false) {
 }
 
 function setupMapLayers() {
-  if (!map || mapSourceReady) return;
+  if (!map || map.getSource('cameras')) return;
+  tuneBasemapContrast();
   map.addSource('cameras', {
     type: 'geojson',
     data: buildCameraGeoJson([]),
     cluster: true,
     clusterMaxZoom: 13,
-    clusterRadius: 44,
+    clusterRadius: 32,
     clusterProperties: {
       changedCount: ['+', ['case', ['get', 'changed'], 1, 0]],
     },
@@ -921,25 +985,32 @@ function setupMapLayers() {
     },
   });
 
-  map.on('mouseenter', 'camera-points', () => { map.getCanvas().style.cursor = 'pointer'; });
-  map.on('mouseleave', 'camera-points', () => { map.getCanvas().style.cursor = ''; });
-  map.on('click', 'camera-points', (event) => {
-    const id = event.features?.[0]?.properties?.id;
-    if (id) openMapPreview(id);
-  });
-  map.on('click', (event) => {
-    const hit = map.queryRenderedFeatures(event.point, { layers: ['camera-points', 'camera-clusters'] });
-    if (!hit.length) closeMapPreview();
-  });
-  map.on('render', scheduleClusterSync);
-  map.on('moveend', () => syncClusterMarkers(false));
-  map.on('idle', () => syncClusterMarkers(false));
+  if (!mapEventsBound) {
+    mapEventsBound = true;
+    map.on('mouseenter', 'camera-points', () => { map.getCanvas().style.cursor = 'pointer'; });
+    map.on('mouseleave', 'camera-points', () => { map.getCanvas().style.cursor = ''; });
+    map.on('click', 'camera-points', (event) => {
+      const id = event.features?.[0]?.properties?.id;
+      if (id) openMapPreview(id);
+    });
+    map.on('click', (event) => {
+      const hit = map.queryRenderedFeatures(event.point, { layers: ['camera-points', 'camera-clusters'] });
+      if (!hit.length) closeMapPreview();
+    });
+    map.on('render', scheduleClusterSync);
+    map.on('moveend', () => syncClusterMarkers(false));
+    map.on('idle', () => syncClusterMarkers(false));
+  }
   mapSourceReady = true;
   renderMapMarkers();
 }
 
 async function ensureMap() {
-  if (map) { renderMapMarkers(); return; }
+  if (map) {
+    renderMapMarkers();
+    requestAnimationFrame(() => map?.resize());
+    return;
+  }
   if (!mapReadyPromise) {
     mapReadyPromise = (async () => {
       mapEl.innerHTML = '<div class="map-loading">Loading map…</div>';
@@ -948,35 +1019,29 @@ async function ensureMap() {
       mapEl.innerHTML = '<div id="map-canvas"></div><div class="map-hud"><strong id="map-count"></strong><button id="fit-map" type="button" class="chip">Fit cameras</button><button id="seattle-map" type="button" class="chip">Seattle</button><button id="map-reset-filters" type="button" class="chip accent" hidden>Reset filters</button></div><div class="map-legend" aria-label="Map marker legend"><span><i class="legend-dot" aria-hidden="true"></i>Still</span><span><i class="legend-dot is-live" aria-hidden="true"></i>Stream</span><span><i class="legend-dot is-changed" aria-hidden="true"></i>Changed</span><span><i class="legend-dot is-issue" aria-hidden="true"></i>Issue</span></div>';
       map = new maplibregl.Map({
         container: 'map-canvas',
-        center: [-122.3321, 47.6062],
-        zoom: 11,
+        center: SEATTLE_CENTER,
+        zoom: SEATTLE_ZOOM,
+        minZoom: 9,
+        maxZoom: 18,
         attributionControl: true,
-        style: {
-          version: 8,
-          sources: {
-            dark: {
-              type: 'raster',
-              tiles: [
-                'https://a.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}@2x.png',
-                'https://b.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}@2x.png',
-                'https://c.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}@2x.png',
-              ],
-              tileSize: 512,
-              attribution: '© OpenStreetMap contributors © CARTO',
-            },
-          },
-          layers: [{ id: 'dark', type: 'raster', source: 'dark' }],
-        },
+        style: OPENFREEMAP_DARK_STYLE,
       });
       map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
       $('#fit-map').addEventListener('click', fitMap);
-      $('#seattle-map').addEventListener('click', () => moveMapTo({ center: [-122.3321, 47.6062], zoom: 11 }));
+      $('#seattle-map').addEventListener('click', () => moveMapTo({ center: SEATTLE_CENTER, zoom: SEATTLE_ZOOM }));
       $('#map-reset-filters').addEventListener('click', () => {
         search.value = '';
         activeCollections = [];
         refilter();
       });
-      map.on('load', setupMapLayers);
+      map.on('style.load', setupMapLayers);
+      map.on('error', () => {
+        if (!usedFallbackStyle && !mapSourceReady) {
+          usedFallbackStyle = true;
+          mapSourceReady = false;
+          map.setStyle(FALLBACK_RASTER_STYLE);
+        }
+      });
     })().catch((error) => {
       mapReadyPromise = null;
       mapEl.innerHTML = `<div class="empty"><strong>Map failed to load</strong><p>${escapeHtml(error.message || String(error))}</p></div>`;
