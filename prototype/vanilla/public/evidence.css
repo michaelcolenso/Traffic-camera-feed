@@ -317,4 +317,9 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .map-shell.has-preview .map-legend,
+  .map-shell.has-pulse-event .map-legend,
+  .map-shell.has-preview .pulse-event-hud {
+    display: none;
+  }
 }

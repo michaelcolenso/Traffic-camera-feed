@@ -85,8 +85,46 @@ try {
   check(await page.locator('.camera-card.is-live .grid-video').count() === 0, 'Live Grid auto streams did not stop when disabled');
   await page.locator('[data-clear-collections]').click();
 
+  await page.locator('[data-mobile-view="wall"]').click();
+  check(new URL(page.url()).searchParams.get('view') === 'wall', 'wall URL state missing');
+  check(await page.evaluate(() => document.body.classList.contains('is-wall') && !document.body.hasAttribute('aria-pressed')), 'mobile wall mode missing or set aria-pressed on body');
+  await page.locator('[data-mobile-view="grid"]').click();
+
+  const firstPin = page.locator('#grid [data-pin-camera]').first();
+  await firstPin.click();
+  check(await firstPin.getAttribute('aria-pressed') === 'true', 'pin button did not update aria-pressed');
+  check(await page.locator('[data-collection="pinned"]').count() === 1, 'Pinned collection chip did not appear');
+  check(await page.locator('[data-share-pinned]').count() === 1, 'Share wall chip did not appear');
+  await firstPin.click();
+  check(await firstPin.getAttribute('aria-pressed') === 'false', 'unpin did not clear aria-pressed');
+
+  await page.route('**/api/history**', async (route) => {
+    const now = Date.now();
+    const imgUrl = bootstrap[0]?.imagePath ? `/api/image?path=${encodeURIComponent(bootstrap[0].imagePath)}` : '/favicon.svg';
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        cameraId: bootstrap[0]?.id || 'cam',
+        hours: 6,
+        frames: [
+          { capturedAt: now - 30 * 60000, imageUrl: imgUrl, sha256: 'a', bytes: 1000, duplicate: false, visual: null },
+          { capturedAt: now - 15 * 60000, imageUrl: imgUrl, sha256: 'b', bytes: 1000, duplicate: false, visual: null },
+          { capturedAt: now - 5 * 60000, imageUrl: imgUrl, sha256: 'c', bytes: 1000, duplicate: false, visual: null },
+        ],
+      }),
+    });
+  });
+
   await page.locator('.camera-image-open').first().click();
   check(await page.locator('#modal[open]').count() === 1, 'camera image did not open focus modal');
+  await page.locator('#history-scrubber').waitFor({ state: 'visible', timeout: 5000 });
+  check(await page.locator('#history-compare').isVisible(), 'Time Machine Before / After control missing');
+  check(await page.locator('#history-timelapse').isVisible(), 'Time Machine Timelapse control missing');
+  await page.locator('#history-compare').click();
+  check(await page.locator('#compare-stage').isVisible(), 'Before / After compare stage did not open');
+  await page.locator('#history-now').click();
+  check(await page.locator('#compare-stage').count() === 0, 'Before / After compare stage did not close on Now');
   const firstFocused = new URL(page.url()).searchParams.get('camera');
   await page.screenshot({ path: 'test-artifacts/mobile-focus.png', fullPage: true });
   await page.locator('#modal [data-focus]').filter({ hasText: 'Next' }).click();
@@ -94,6 +132,7 @@ try {
   check(await page.locator('#modal[open]').count() === 1, 'focus modal closed during next-camera navigation');
   check(Boolean(nextFocused) && nextFocused !== firstFocused, 'next-camera navigation did not update focus URL state');
   await page.locator('#close').click();
+  await page.unroute('**/api/history**');
 
   const eventCameras = bootstrap.filter((camera) => Number.isFinite(camera.lat) && Number.isFinite(camera.lng)).slice(0, 2);
   if (eventCameras.length === 2) {
@@ -179,6 +218,14 @@ try {
   await desktop.goto(base, { waitUntil: 'networkidle' });
   check(await desktop.locator('#settings-toggle').isVisible(), 'desktop Settings control missing');
   check(await desktop.locator('#grid-view').isVisible(), 'desktop view toggle missing');
+  await desktop.locator('#wall-view').click();
+  await desktop.locator('#wall-controls button[data-wall-density="s"]').click();
+  check(await desktop.evaluate(() => document.body.dataset.wallDensity === 's' && !document.body.hasAttribute('aria-pressed')), 'desktop wall density toggle failed or set aria-pressed on body');
+  await desktop.locator('#theater-toggle').click();
+  check(await desktop.evaluate(() => document.body.classList.contains('is-theater')) && await desktop.locator('#theater-hud').isVisible(), 'theater mode did not activate');
+  await desktop.locator('#exit-theater').click();
+  check(await desktop.evaluate(() => !document.body.classList.contains('is-theater')), 'theater mode did not exit');
+  await desktop.locator('#grid-view').click();
   await desktop.screenshot({ path: 'test-artifacts/desktop-grid.png', fullPage: true });
   await desktop.close();
 } finally {

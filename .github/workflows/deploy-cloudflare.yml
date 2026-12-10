@@ -86,7 +86,7 @@ jobs:
             echo "Production readiness ${attempt}/12: home=${home_status}, js=${js_status}, cameras=${api_status}, history=${history_status}, pulse=${pulse_status}"
             if [ "$home_status" = "200" ] && [ "$js_status" = "200" ] && [ "$api_status" = "200" ] && [ "$history_status" = "200" ] && [ "$pulse_status" = "200" ] \
               && grep -q 'Seattle Traffic Watch' /tmp/cams-home \
-              && grep -q 'window.__CAMERAS__=' /tmp/cams-home \
+              && grep -q 'id="bootstrap-data"' /tmp/cams-home \
               && grep -q 'data-collection="live"' /tmp/cams-home \
               && jq -e 'type == "array" and length > 0 and (.[0].collections | type == "array")' /tmp/cams-cameras >/dev/null \
               && jq -e 'has("frames") and has("cameras") and has("latest")' /tmp/cams-history >/dev/null \

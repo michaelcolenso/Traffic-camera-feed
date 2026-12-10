@@ -452,6 +452,46 @@ function haversineKm(a: Observation, b: Observation): number {
   return 6371 * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
 }
 
+function shortCameraLabel(label: string): string {
+  const compact = label
+    .replace(/\bAvenue\b/gi, 'Ave')
+    .replace(/\bStreet\b/gi, 'St')
+    .replace(/\bBoulevard\b/gi, 'Blvd')
+    .replace(/\s+(?:NS|EW|NB|SB|EB|WB)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return compact.length <= 24 ? compact : `${compact.slice(0, 23).trimEnd()}…`;
+}
+
+function clampedNumber(raw: string | null, fallback: number, min: number, max: number): number {
+  if (raw === null || raw.trim() === '') return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(Math.max(parsed, min), max);
+}
+
+const SHARED_PLACEHOLDER_THRESHOLD = 3;
+
+function detectSharedPlaceholders(grouped: Map<string, SnapshotRow[]>) {
+  const shaCounts = new Map<string, number>();
+  const fpCounts = new Map<string, number>();
+  for (const rows of grouped.values()) {
+    const latest = rows[rows.length - 1];
+    if (!latest) continue;
+    if (latest.sha256) shaCounts.set(latest.sha256, (shaCounts.get(latest.sha256) ?? 0) + 1);
+    if (latest.visual_fingerprint) {
+      fpCounts.set(latest.visual_fingerprint, (fpCounts.get(latest.visual_fingerprint) ?? 0) + 1);
+    }
+  }
+  const sharedSha = new Set(
+    [...shaCounts.entries()].filter(([, count]) => count >= SHARED_PLACEHOLDER_THRESHOLD).map(([sha]) => sha),
+  );
+  const sharedFp = new Set(
+    [...fpCounts.entries()].filter(([, count]) => count >= SHARED_PLACEHOLDER_THRESHOLD).map(([fp]) => fp),
+  );
+  return { sharedSha, sharedFp };
+}
+
 function correlate(items: Observation[]): CorrelatedEvent[] {
   const eligible = items.filter((item) => (
     item.latitude != null
@@ -461,7 +501,8 @@ function correlate(items: Observation[]): CorrelatedEvent[] {
     && (item.persistenceSamples >= 2 || item.severity !== 'low')
   ));
   const used = new Set<string>();
-  const events: CorrelatedEvent[] = [];
+  const cellCounts = new Map<string, number>();
+  const drafts: Array<CorrelatedEvent & { corridor: string | null; anchorLabel: string; baseTitle: string }> = [];
   for (const anchor of eligible) {
     if (used.has(anchor.cameraId)) continue;
     const group = eligible.filter((candidate) => !used.has(candidate.cameraId) && Math.abs(candidate.capturedAt - anchor.capturedAt) <= CORRELATION_WINDOW_MS && haversineKm(anchor, candidate) <= CORRELATION_RADIUS_KM);
@@ -471,12 +512,30 @@ function correlate(items: Observation[]): CorrelatedEvent[] {
     const lng = group.reduce((sum, item) => sum + Number(item.longitude), 0) / group.length;
     const highCount = group.filter((item) => item.severity === 'high').length;
     const highConfidence = group.filter((item) => item.confidence === 'high').length;
-    const corridors = group.map((item) => item.corridor).filter(Boolean) as string[];
-    const corridor = corridors.length ? corridors.sort((a, b) => corridors.filter((value) => value === b).length - corridors.filter((value) => value === a).length)[0] : null;
-    const title = corridor ? `${corridor} area changing` : 'Nearby cameras changing';
-    events.push({
-      id: `event-${anchor.cameraId}-${anchor.capturedAt}`,
-      title,
+    const corridorCounts = new Map<string, number>();
+    for (const item of group) {
+      if (item.corridor) corridorCounts.set(item.corridor, (corridorCounts.get(item.corridor) ?? 0) + 1);
+    }
+    let corridor: string | null = null;
+    let bestCount = 0;
+    for (const [name, count] of corridorCounts) {
+      if (count > bestCount) {
+        corridor = name;
+        bestCount = count;
+      }
+    }
+    const baseTitle = corridor ? `${corridor} area changing` : 'Nearby cameras changing';
+    const slug = (corridor || 'area').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'area';
+    const baseId = `event-${slug}-${Math.round(lat * 100)}-${Math.round(lng * 100)}`;
+    const seenCount = (cellCounts.get(baseId) ?? 0) + 1;
+    cellCounts.set(baseId, seenCount);
+    const id = seenCount === 1 ? baseId : `${baseId}-${seenCount}`;
+    drafts.push({
+      id,
+      title: baseTitle,
+      baseTitle,
+      corridor,
+      anchorLabel: anchor.label,
       cameraIds: group.map((item) => item.cameraId),
       cameraCount: group.length,
       firstObservedAt: Math.min(...group.map((item) => item.evidence.firstObservedAt || item.capturedAt)),
@@ -487,7 +546,20 @@ function correlate(items: Observation[]): CorrelatedEvent[] {
       detail: `${group.length} nearby cameras changed within ${Math.round(CORRELATION_WINDOW_MS / 60000)} minutes`,
     });
   }
-  return events.sort((a, b) => b.cameraCount - a.cameraCount || b.lastObservedAt - a.lastObservedAt).slice(0, 8);
+
+  const topDrafts = drafts
+    .sort((a, b) => b.cameraCount - a.cameraCount || b.lastObservedAt - a.lastObservedAt)
+    .slice(0, 8);
+  const titleCounts = new Map<string, number>();
+  for (const draft of topDrafts) {
+    titleCounts.set(draft.baseTitle, (titleCounts.get(draft.baseTitle) ?? 0) + 1);
+  }
+  return topDrafts.map(({ corridor, anchorLabel, baseTitle, ...event }) => {
+    if ((titleCounts.get(baseTitle) ?? 0) <= 1) return event;
+    const qualifier = shortCameraLabel(anchorLabel);
+    const title = corridor ? `${corridor} (${qualifier}) changing` : `${qualifier} area changing`;
+    return { ...event, title };
+  });
 }
 
 export function analyzePulseSnapshots(
@@ -496,9 +568,19 @@ export function analyzePulseSnapshots(
   windowMinutes = DEFAULT_WINDOW_MINUTES,
   limit = 12,
 ) {
-  const prepared = [...grouped.values()]
-    .map((rows) => prepareCamera(rows))
-    .filter((entry): entry is PreparedCamera => Boolean(entry));
+  const { sharedSha, sharedFp } = detectSharedPlaceholders(grouped);
+  const isPlaceholder = (row: SnapshotRow) => (
+    sharedSha.has(row.sha256) || Boolean(row.visual_fingerprint && sharedFp.has(row.visual_fingerprint))
+  );
+
+  const prepared: PreparedCamera[] = [];
+  for (const rows of grouped.values()) {
+    const latest = rows[rows.length - 1];
+    if (!latest || isPlaceholder(latest)) continue;
+    const cleaned = rows.filter((row) => !isPlaceholder(row));
+    const entry = prepareCamera(cleaned);
+    if (entry) prepared.push(entry);
+  }
   const ambientBySlot = computeAmbientBySlot(prepared);
   const hasVisualCoverage = prepared.some((entry) => entry.baseline !== null);
 
@@ -544,8 +626,8 @@ export async function handlePulseRequest(request: Request, url: URL, env: PulseB
   if (url.pathname !== '/api/pulse') return null;
   if (request.method !== 'GET') return new Response('Method not allowed', { status: 405, headers: { Allow: 'GET' } });
   if (!env.HISTORY_DB) return json({ error: 'Pulse history is not configured' }, { status: 503 });
-  const windowMinutes = Math.min(Math.max(Math.floor(Number(url.searchParams.get('window') || DEFAULT_WINDOW_MINUTES)), 15), MAX_WINDOW_MINUTES);
-  const limit = Math.min(Math.max(Math.floor(Number(url.searchParams.get('limit') || 12)), 1), MAX_LIMIT);
+  const windowMinutes = Math.floor(clampedNumber(url.searchParams.get('window'), DEFAULT_WINDOW_MINUTES, 15, MAX_WINDOW_MINUTES));
+  const limit = Math.floor(clampedNumber(url.searchParams.get('limit'), 12, 1, MAX_LIMIT));
   const now = Date.now();
   const cutoff = now - windowMinutes * 60000;
   const result = await env.HISTORY_DB.prepare(`
@@ -553,7 +635,7 @@ export async function handlePulseRequest(request: Request, url: URL, env: PulseB
            visual_fingerprint, mean_luma, visual_contrast, latitude, longitude
       FROM camera_snapshots
      WHERE captured_at >= ?
-     ORDER BY camera_id ASC, captured_at ASC
+     ORDER BY captured_at ASC
   `).bind(cutoff).all<SnapshotRow>();
 
   const grouped = new Map<string, SnapshotRow[]>();

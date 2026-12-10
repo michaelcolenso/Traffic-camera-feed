@@ -319,6 +319,13 @@ async function deleteSnapshotRows(db: HistoryD1Database, ids: number[]): Promise
   }
 }
 
+function clampedNumber(raw: string | null, fallback: number, min: number, max: number): number {
+  if (raw === null || raw.trim() === '') return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(Math.max(parsed, min), max);
+}
+
 export async function purgeHistory(env: HistoryBindings, now = Date.now()): Promise<void> {
   if (!hasBindings(env)) return;
   const cutoff = now - RETENTION_MS;
@@ -336,11 +343,14 @@ export async function purgeHistory(env: HistoryBindings, now = Date.now()): Prom
 
     const keys = [...new Set(rows.map((row) => row.r2_key))];
     const referenced = new Set<string>();
-    for (const key of keys) {
+    const keyChunkSize = D1_MAX_BOUND_PARAMS - 1;
+    for (let i = 0; i < keys.length; i += keyChunkSize) {
+      const chunk = keys.slice(i, i + keyChunkSize);
+      const placeholders = chunk.map(() => '?').join(',');
       const stillUsed = await env.HISTORY_DB.prepare(
-        'SELECT 1 AS found FROM camera_snapshots WHERE r2_key = ? AND captured_at >= ? LIMIT 1',
-      ).bind(key, cutoff).first<{ found: number }>();
-      if (stillUsed) referenced.add(key);
+        `SELECT DISTINCT r2_key FROM camera_snapshots WHERE r2_key IN (${placeholders}) AND captured_at >= ?`,
+      ).bind(...chunk, cutoff).all<{ r2_key: string }>();
+      for (const row of stillUsed.results ?? []) referenced.add(row.r2_key);
     }
     const deletable = keys.filter((key) => !referenced.has(key));
     if (deletable.length) await env.HISTORY_BUCKET.delete(deletable);
@@ -386,8 +396,8 @@ export async function handleHistoryRequest(request: Request, url: URL, env: Hist
   if (request.method !== 'GET') return new Response('Method not allowed', { status: 405 });
   const cameraId = safeCameraId(url.searchParams.get('camera'));
   if (!cameraId) return json({ error: 'Invalid camera id' }, { status: 400 });
-  const hours = Math.min(Math.max(Number(url.searchParams.get('hours') || 6), 0.1), 48);
-  const limit = Math.min(Math.max(Math.floor(Number(url.searchParams.get('limit') || 96)), 1), MAX_HISTORY_LIMIT);
+  const hours = clampedNumber(url.searchParams.get('hours'), 6, 0.1, 48);
+  const limit = Math.floor(clampedNumber(url.searchParams.get('limit'), 96, 1, MAX_HISTORY_LIMIT));
   const cutoff = Date.now() - hours * 60 * 60 * 1000;
   const result = await env.HISTORY_DB.prepare(
     `SELECT captured_at, r2_key, sha256, bytes, is_duplicate, visual_fingerprint, mean_luma, visual_contrast

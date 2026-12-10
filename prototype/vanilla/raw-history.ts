@@ -1,4 +1,5 @@
 import { measureRawVisual } from './visual-fingerprint';
+import { isSafeCameraImagePath } from './worker';
 
 export type RawHistoryCamera = {
   id: string;
@@ -33,10 +34,10 @@ type ReadyBindings = {
 };
 
 const CAMERA_HOST = 'www.seattle.gov';
-const CAMERA_PREFIX = '/trafficcams/images/';
 const HISTORY_PREFIX = 'frames/';
 const CAPTURE_BUCKETS = 5;
 const CAPTURE_CONCURRENCY = 6;
+const FRAME_FETCH_TIMEOUT_MS = 8000;
 
 function hasBindings(env: RawHistoryBindings): env is ReadyBindings {
   return Boolean(env.HISTORY_DB && env.HISTORY_BUCKET);
@@ -82,29 +83,47 @@ function mediaType(contentType: string): string {
 }
 
 async function fetchRawFrame(camera: RawHistoryCamera): Promise<FrameOk | FrameSkip> {
-  if (!camera.imagePath.startsWith(CAMERA_PREFIX) || camera.imagePath.includes('..')) throw new Error('invalid camera path');
+  if (!isSafeCameraImagePath(camera.imagePath)) throw new Error('invalid camera path');
   const upstream = new URL(camera.imagePath, `https://${CAMERA_HOST}`);
-  const response = await fetch(upstream, {
-    headers: {
-      Accept: 'image/jpeg,image/png,image/gif,image/webp,image/*,*/*;q=0.8',
-      'Cache-Control': 'no-cache',
-    },
-    cf: {
-      cacheEverything: false,
-      cacheTtl: 0,
-    },
-  } as RequestInit);
-  if (!response.ok) return { skipped: true, reason: `snapshot ${response.status}` };
+  let response: Response;
+  try {
+    response = await fetch(upstream, {
+      headers: {
+        Accept: 'image/jpeg,image/png,image/gif,image/webp,image/*,*/*;q=0.8',
+        'Cache-Control': 'no-cache',
+      },
+      signal: AbortSignal.timeout(FRAME_FETCH_TIMEOUT_MS),
+      cf: {
+        cacheEverything: false,
+        cacheTtl: 0,
+      },
+    } as RequestInit);
+  } catch (error) {
+    if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+      return { skipped: true, reason: 'timeout' };
+    }
+    throw error;
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    return { skipped: true, reason: `snapshot ${response.status}` };
+  }
   const contentType = response.headers.get('Content-Type') || 'application/octet-stream';
   if (!mediaType(contentType).startsWith('image/')) {
+    await response.body?.cancel().catch(() => {});
     return { skipped: true, reason: `non-image ${mediaType(contentType)}` };
   }
   return { skipped: false, bytes: await response.arrayBuffer(), contentType };
 }
 
-async function captureOne(env: ReadyBindings, camera: RawHistoryCamera, capturedAt: number): Promise<'stored' | 'duplicate' | 'skipped'> {
+type CaptureOutcome = {
+  status: 'stored' | 'duplicate' | 'skipped';
+  visualMeasured: boolean;
+};
+
+async function captureOne(env: ReadyBindings, camera: RawHistoryCamera, capturedAt: number): Promise<CaptureOutcome> {
   const frame = await fetchRawFrame(camera);
-  if (frame.skipped === true) return 'skipped';
+  if (frame.skipped === true) return { status: 'skipped', visualMeasured: false };
   const { bytes, contentType } = frame;
   const sha256 = await digestHex(bytes);
   const latest = await env.HISTORY_DB.prepare(
@@ -125,6 +144,7 @@ async function captureOne(env: ReadyBindings, camera: RawHistoryCamera, captured
   let visualFingerprint: string | null = null;
   let meanLuma: number | null = null;
   let visualContrast: number | null = null;
+  let measuredThisFrame = false;
 
   if (!latest || latest.sha256 !== sha256 || !key) {
     key = frameKey(camera.id, capturedAt, contentType);
@@ -137,6 +157,7 @@ async function captureOne(env: ReadyBindings, camera: RawHistoryCamera, captured
       visualFingerprint = visual.fingerprint;
       meanLuma = visual.meanLuma;
       visualContrast = visual.contrast;
+      measuredThisFrame = true;
     }
   } else {
     duplicate = 1;
@@ -149,6 +170,7 @@ async function captureOne(env: ReadyBindings, camera: RawHistoryCamera, captured
         visualFingerprint = visual.fingerprint;
         meanLuma = visual.meanLuma;
         visualContrast = visual.contrast;
+        measuredThisFrame = true;
       }
     }
   }
@@ -173,7 +195,7 @@ async function captureOne(env: ReadyBindings, camera: RawHistoryCamera, captured
     Number.isFinite(camera.lng) ? camera.lng : null,
   ).run();
 
-  return duplicate ? 'duplicate' : 'stored';
+  return { status: duplicate ? 'duplicate' : 'stored', visualMeasured: measuredThisFrame };
 }
 
 async function mapLimit<T>(items: T[], limit: number, work: (item: T) => Promise<void>): Promise<void> {
@@ -193,6 +215,7 @@ export async function captureRawHistory(env: RawHistoryBindings, cameras: RawHis
   const bucket = new Date(scheduledAt).getUTCMinutes() % CAPTURE_BUCKETS;
   const selected = cameras.filter((camera) => cameraBucket(camera.id) === bucket);
   let stored = 0;
+  let visualMeasured = 0;
   let duplicate = 0;
   let skipped = 0;
   let failed = 0;
@@ -200,14 +223,19 @@ export async function captureRawHistory(env: RawHistoryBindings, cameras: RawHis
   await mapLimit(selected, CAPTURE_CONCURRENCY, async (camera) => {
     try {
       const result = await captureOne(env, camera, scheduledAt);
-      if (result === 'stored') stored += 1;
-      else if (result === 'duplicate') duplicate += 1;
-      else skipped += 1;
+      if (result.status === 'stored') {
+        stored += 1;
+        if (result.visualMeasured) visualMeasured += 1;
+      } else if (result.status === 'duplicate') {
+        duplicate += 1;
+      } else {
+        skipped += 1;
+      }
     } catch (error) {
       failed += 1;
       console.error(JSON.stringify({ event: 'raw_history_capture_error', camera: camera.id, message: error instanceof Error ? error.message : String(error) }));
     }
   });
 
-  console.log(JSON.stringify({ event: 'raw_history_capture_complete', bucket, selected: selected.length, stored, duplicate, skipped, failed }));
+  console.log(JSON.stringify({ event: 'raw_history_capture_complete', bucket, selected: selected.length, stored, visualMeasured, duplicate, skipped, failed }));
 }

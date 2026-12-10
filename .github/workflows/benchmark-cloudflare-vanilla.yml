@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   benchmark:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
@@ -59,7 +59,7 @@ jobs:
             js_status="$(curl --silent --show-error --max-time 15 -o /tmp/vanilla.js -w '%{http_code}' "$VANILLA_URL/benchmark.js" || true)"
             api_status="$(curl --silent --show-error --max-time 15 -o /tmp/cameras.json -w '%{http_code}' "$VANILLA_URL/api/cameras?source=arcgis" || true)"
             echo "Preview readiness ${attempt}/12: home=${home_status}, js=${js_status}, api=${api_status}"
-            if [ "$home_status" = 200 ] && [ "$js_status" = 200 ] && [ "$api_status" = 200 ] && grep -q 'Seattle Traffic Watch' /tmp/vanilla.html && grep -q 'window.__CAMERAS__=' /tmp/vanilla.html && grep -q 'data-collection="live"' /tmp/vanilla.html && grep -q 'map-view' /tmp/vanilla.html; then
+            if [ "$home_status" = 200 ] && [ "$js_status" = 200 ] && [ "$api_status" = 200 ] && grep -q 'Seattle Traffic Watch' /tmp/vanilla.html && grep -q 'id="bootstrap-data"' /tmp/vanilla.html && grep -q 'data-collection="live"' /tmp/vanilla.html && grep -q 'map-view' /tmp/vanilla.html; then
               ready=1
               break
             fi

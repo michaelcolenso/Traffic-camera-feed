@@ -1,9 +1,17 @@
-const DEFAULT_ARCGIS = window.__DEFAULT_ARCGIS__;
+const bootstrapNode = document.getElementById('bootstrap-data');
+let bootstrapData = null;
+if (bootstrapNode?.textContent) {
+  try { bootstrapData = JSON.parse(bootstrapNode.textContent); } catch {}
+}
+const DEFAULT_ARCGIS = bootstrapData?.defaultArcgis || window.__DEFAULT_ARCGIS__;
 const PIN_STORAGE_KEY = 'stw:pinned:v1';
 const WALL_DENSITY_KEY = 'stw:wall-density:v1';
 const PACIFIC_TZ = 'America/Los_Angeles';
-let cameras = window.__CAMERAS__ || [];
-const bootstrapCameraCount = Number(window.__CAMERA_COUNT__ || cameras.length);
+let cameras = Array.isArray(bootstrapData?.cameras) ? bootstrapData.cameras : (window.__CAMERAS__ || []);
+const bootstrapCameraCount = Number(bootstrapData?.cameraCount || window.__CAMERA_COUNT__ || cameras.length);
+window.__CAMERAS__ = cameras;
+window.__CAMERA_COUNT__ = bootstrapCameraCount;
+window.__DEFAULT_ARCGIS__ = DEFAULT_ARCGIS;
 let catalogReady = cameras.length >= bootstrapCameraCount;
 let filtered = cameras;
 let visible = matchMedia('(min-width:768px)').matches ? 16 : 6;
@@ -34,6 +42,7 @@ const MAX_AUTO_LIVE = 4;
 let focusHistory = null;
 let timeMachineMode = 'now';
 let timelapseTimer = null;
+let timelapseRunId = 0;
 let pulse = null;
 let pulseByCamera = new Map();
 let activePulseEventId = null;
@@ -195,9 +204,9 @@ function highlightLabel(label, query) {
   }
   return out;
 }
-function imageUrl(camera, width = 480, fresh = false, exactNow = false) {
+function imageUrl(camera, _width = 480, fresh = false, exactNow = false) {
   const bucket = exactNow ? `&v=${Date.now()}` : fresh ? `&v=${Math.floor(Date.now() / 30000)}` : '';
-  return `/api/image?path=${encodeURIComponent(camera.imagePath)}&w=${width}${bucket}`;
+  return `/api/image?path=${encodeURIComponent(camera.imagePath)}${bucket}`;
 }
 function cameraById(id) { return cameras.find((camera) => camera.id === id); }
 function getHealth(camera) { return health.get(camera.id) || {}; }
@@ -257,7 +266,6 @@ function matchesCollection(camera, id) {
   if (id === 'pinned') return pinnedIds.has(camera.id);
   if (id === 'unusual') return isUnusual(camera);
   if (id === 'live') return Boolean(camera.videoUrl);
-  if (id === 'recent') return Boolean(h.lastImageRefresh && Date.now() - h.lastImageRefresh < 60000);
   if (id === 'issues') return Boolean(h.lastImageError || h.lastStreamError);
   return Array.isArray(camera.collections) && camera.collections.includes(id);
 }
@@ -636,6 +644,22 @@ function setTheater(active, toggleFullscreen = true) {
   }
 }
 
+function catalogSignature(list) {
+  return list
+    .map((camera) => [
+      camera.id,
+      camera.label,
+      camera.imagePath,
+      camera.videoUrl || '',
+      camera.directVideoUrl || '',
+      camera.lat ?? '',
+      camera.lng ?? '',
+      camera.status || '',
+      Array.isArray(camera.collections) ? camera.collections.join(',') : '',
+    ].join('\t'))
+    .join('\n');
+}
+
 async function loadCameras(force = false) {
   sourceError.textContent = '';
   const url = new URL('/api/cameras', location.origin);
@@ -648,6 +672,13 @@ async function loadCameras(force = false) {
     const next = await response.json();
     if (!Array.isArray(next)) throw new Error('Unexpected camera payload');
     const upgradingBootstrap = !catalogReady && source === 'arcgis' && !force && featureService === DEFAULT_ARCGIS;
+    const isBackgroundRefresh = catalogReady && !force;
+    if (isBackgroundRefresh && catalogSignature(cameras) === catalogSignature(next)) {
+      lastSync = Date.now();
+      if (!settings.hidden) renderDiagnostics();
+      return;
+    }
+    const prevVisible = visible;
     cameras = next;
     window.__CAMERAS__ = next;
     catalogReady = true;
@@ -661,6 +692,11 @@ async function loadCameras(force = false) {
       updateUrl();
     } else {
       refilter();
+      if (isBackgroundRefresh && isTileView() && prevVisible > visible) {
+        visible = Math.min(prevVisible, filtered.length);
+        renderGrid(false);
+        if (liveGridEnabled) queueMicrotask(syncLiveGrid);
+      }
     }
     if (!settings.hidden) renderDiagnostics();
   } catch (error) {
@@ -709,26 +745,37 @@ function setView(next) {
   else if (liveGridEnabled) queueMicrotask(syncLiveGrid);
 }
 
-function loadScript(src) {
+function loadScript(src, integrity = null) {
   return new Promise((resolve, reject) => {
     const s = document.createElement('script');
+    if (integrity) {
+      s.crossOrigin = 'anonymous';
+      s.integrity = integrity;
+    }
     s.src = src;
     s.onload = resolve;
     s.onerror = reject;
     document.head.append(s);
   });
 }
-function loadStyle(href) {
+function loadStyle(href, integrity = null) {
   if ([...document.styleSheets].some((s) => s.href === new URL(href, location.href).href)) return;
   const link = document.createElement('link');
   link.rel = 'stylesheet';
+  if (integrity) {
+    link.crossOrigin = 'anonymous';
+    link.integrity = integrity;
+  }
   link.href = href;
   document.head.append(link);
 }
 function ensureHlsScript() {
   if (window.Hls) return Promise.resolve();
   if (!hlsScriptPromise) {
-    hlsScriptPromise = loadScript('https://cdn.jsdelivr.net/npm/hls.js@1.6.15/dist/hls.min.js').catch((error) => {
+    hlsScriptPromise = loadScript(
+      'https://cdn.jsdelivr.net/npm/hls.js@1.6.15/dist/hls.min.js',
+      'sha384-iZBI1/lW9u8FcBjxuQ8nPTsU7TXhZNtzkV8H3gQHSTgz+VYQoKWqGlBHqhO84alJ',
+    ).catch((error) => {
       hlsScriptPromise = null;
       throw error;
     });
@@ -825,6 +872,7 @@ function updateSelectedMapHalo() {
 function closeMapPreview() {
   selectedMapCameraId = null;
   updateSelectedMapHalo();
+  mapEl?.classList.remove('has-preview');
   const preview = $('#map-preview');
   if (preview) {
     preview.hidden = true;
@@ -837,6 +885,7 @@ function openMapPreview(id) {
   if (!camera || !mapEl) return;
   selectedMapCameraId = id;
   updateSelectedMapHalo();
+  mapEl.classList.add('has-preview');
   let preview = $('#map-preview');
   if (!preview) {
     mapEl.insertAdjacentHTML('beforeend', '<aside id="map-preview" class="map-preview" aria-label="Camera preview" hidden></aside>');
@@ -1014,8 +1063,14 @@ async function ensureMap() {
   if (!mapReadyPromise) {
     mapReadyPromise = (async () => {
       mapEl.innerHTML = '<div class="map-loading">Loading map…</div>';
-      loadStyle('https://unpkg.com/maplibre-gl@5.19.0/dist/maplibre-gl.css');
-      await loadScript('https://unpkg.com/maplibre-gl@5.19.0/dist/maplibre-gl.js');
+      loadStyle(
+        'https://unpkg.com/maplibre-gl@5.19.0/dist/maplibre-gl.css',
+        'sha384-MGCxhspF/+ufueUgol3FDkiAYQbpSNRhBT0VWHJt64U8qIy9qlnXWx8LAbj6niPH',
+      );
+      await loadScript(
+        'https://unpkg.com/maplibre-gl@5.19.0/dist/maplibre-gl.js',
+        'sha384-pEfbADcwebVj4NNOvWFLUkm+FiGTICE5bChpV647czG7OpSqcHNgxM8QawfAkbRO',
+      );
       mapEl.innerHTML = '<div id="map-canvas"></div><div class="map-hud"><strong id="map-count"></strong><button id="fit-map" type="button" class="chip">Fit cameras</button><button id="seattle-map" type="button" class="chip">Seattle</button><button id="map-reset-filters" type="button" class="chip accent" hidden>Reset filters</button></div><div class="map-legend" aria-label="Map marker legend"><span><i class="legend-dot" aria-hidden="true"></i>Still</span><span><i class="legend-dot is-live" aria-hidden="true"></i>Stream</span><span><i class="legend-dot is-changed" aria-hidden="true"></i>Changed</span><span><i class="legend-dot is-issue" aria-hidden="true"></i>Issue</span></div>';
       map = new maplibregl.Map({
         container: 'map-canvas',
@@ -1121,26 +1176,84 @@ function nearest(camera, limit = 4) {
     .map((item) => item.candidate);
 }
 
-function preferredVideoUrl(camera) { return camera.directVideoUrl || camera.videoUrl; }
+function videoCandidates(camera) {
+  const urls = [camera.directVideoUrl, camera.videoUrl].filter(Boolean);
+  return [...new Set(urls)];
+}
 function withTimeout(promise, ms, message = 'Video connection timed out') {
   let timer;
   const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms); });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 async function attachHls(video, camera, onFatal) {
-  const streamSource = preferredVideoUrl(camera);
-  if (!streamSource) throw new Error('No video source');
-  if (video.canPlayType('application/vnd.apple.mpegurl')) {
-    video.src = streamSource;
-    return null;
+  const sources = videoCandidates(camera);
+  if (!sources.length) throw new Error('No video source');
+  const canPlayNative = Boolean(video.canPlayType('application/vnd.apple.mpegurl'));
+  if (!canPlayNative) {
+    await ensureHlsScript();
+    if (!window.Hls?.isSupported()) throw new Error('HLS playback is not supported');
   }
-  await ensureHlsScript();
-  if (!window.Hls?.isSupported()) throw new Error('HLS playback is not supported');
-  const instance = new Hls({ enableWorker: true, lowLatencyMode: false });
-  instance.loadSource(streamSource);
-  instance.attachMedia(video);
-  instance.on(Hls.Events.ERROR, (_event, data) => { if (data.fatal) onFatal?.(data); });
-  return instance;
+
+  let destroyed = false;
+  let sourceIndex = 0;
+  let instance = null;
+
+  const onNativeError = () => {
+    if (destroyed) return;
+    if (sourceIndex + 1 < sources.length) {
+      sourceIndex += 1;
+      cleanupCurrent();
+      attachCurrent();
+      video.play().catch(() => {});
+      return;
+    }
+    onFatal?.(new Error('Native HLS playback error'));
+  };
+
+  const cleanupCurrent = () => {
+    if (instance) {
+      try { instance.destroy(); } catch {}
+      instance = null;
+    }
+    video.removeEventListener('error', onNativeError);
+  };
+
+  const attachCurrent = () => {
+    if (destroyed) return;
+    const streamSource = sources[sourceIndex];
+    if (canPlayNative) {
+      video.addEventListener('error', onNativeError);
+      video.src = streamSource;
+      return;
+    }
+    instance = new Hls({ enableWorker: true, lowLatencyMode: false });
+    instance.loadSource(streamSource);
+    instance.attachMedia(video);
+    instance.on(Hls.Events.ERROR, (_event, data) => {
+      if (destroyed || !data?.fatal) return;
+      if (sourceIndex + 1 < sources.length) {
+        sourceIndex += 1;
+        cleanupCurrent();
+        attachCurrent();
+        video.play().catch(() => {});
+        return;
+      }
+      onFatal?.(data);
+    });
+  };
+
+  attachCurrent();
+
+  return {
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      cleanupCurrent();
+      try { video.pause(); } catch {}
+      video.removeAttribute('src');
+      try { video.load(); } catch {}
+    },
+  };
 }
 
 function setFocusStreamStatus(message, isError = false, camera = null) {
@@ -1160,7 +1273,7 @@ function setFocusStreamStatus(message, isError = false, camera = null) {
 }
 
 async function setupVideo(camera) {
-  if (!camera.videoUrl) return;
+  if (!videoCandidates(camera).length) return;
   const video = $('#focus-video');
   const fallbackImg = $('#focus-snapshot-fallback');
   if (!video) return;
@@ -1183,7 +1296,6 @@ async function setupVideo(camera) {
 
   video.onplaying = () => { if (focusedId === camera.id && timeMachineMode === 'now') setFocusStreamStatus('', false); };
   video.oncanplay = () => { if (focusedId === camera.id && timeMachineMode === 'now') setFocusStreamStatus('', false); };
-  video.onerror = () => handleFailure();
 
   try {
     hls = await attachHls(video, camera, handleFailure);
@@ -1199,7 +1311,21 @@ async function setupVideo(camera) {
     handleFailure();
   }
 }
-function destroyVideo() { if (hls) { hls.destroy(); hls = null; } }
+function destroyVideo() {
+  if (hls) {
+    hls.destroy();
+    hls = null;
+  }
+  const video = $('#focus-video');
+  if (video) {
+    video.onplaying = null;
+    video.oncanplay = null;
+    video.onerror = null;
+    try { video.pause(); } catch {}
+    video.removeAttribute('src');
+    try { video.load(); } catch {}
+  }
+}
 
 function updateGridPlayerUi(id, playing) {
   const cardEl = grid.querySelector(`.camera-card[data-camera-id="${CSS.escape(id)}"]`);
@@ -1235,7 +1361,7 @@ async function startGridVideo(id, mode = 'manual') {
   if (gridPlayers.has(id)) return;
   const camera = cameraById(id);
   const cardEl = grid.querySelector(`.camera-card[data-camera-id="${CSS.escape(id)}"]`);
-  if (!camera?.videoUrl || !cardEl) return;
+  if (!camera || !videoCandidates(camera).length || !cardEl) return;
   const shell = cardEl.querySelector('.image-shell');
   const img = shell?.querySelector('img');
   if (!shell || !img) return;
@@ -1259,7 +1385,12 @@ async function startGridVideo(id, mode = 'manual') {
     button.setAttribute('aria-label', `Connecting live video for ${camera.label}`);
   }
   try {
-    player.hls = await attachHls(video, camera, () => { noteHealth(camera, 'stream-error'); stopGridVideo(id); });
+    const handle = await attachHls(video, camera, () => { noteHealth(camera, 'stream-error'); stopGridVideo(id); });
+    if (!gridPlayers.has(id)) {
+      handle.destroy();
+      return;
+    }
+    player.hls = handle;
     await withTimeout(video.play(), 8000);
     if (!gridPlayers.has(id)) return;
     img.hidden = true;
@@ -1271,14 +1402,14 @@ async function startGridVideo(id, mode = 'manual') {
   }
 }
 function syncLiveGrid() {
-  if (!liveGridEnabled || grid.hidden || document.hidden) return;
+  if (!liveGridEnabled || grid.hidden || document.hidden || modal.open) return;
   const nearViewport = [...grid.querySelectorAll('.camera-card')]
     .map((cardEl) => {
       const rect = cardEl.getBoundingClientRect();
       return rect.bottom >= -120 && rect.top <= innerHeight + 720 ? cameraById(cardEl.dataset.cameraId) : null;
     })
-    .filter((camera) => camera?.videoUrl);
-  const candidates = [...visibleCards].map(cameraById).filter((camera) => camera?.videoUrl).concat(nearViewport);
+    .filter((camera) => camera && videoCandidates(camera).length);
+  const candidates = [...visibleCards].map(cameraById).filter((camera) => camera && videoCandidates(camera).length).concat(nearViewport);
   const autoCandidates = [...new Map(candidates.map((camera) => [camera.id, camera])).values()].slice(0, MAX_AUTO_LIVE);
   const target = new Set(autoCandidates.map((camera) => camera.id));
   for (const [id, player] of gridPlayers) if (player.mode === 'auto' && !target.has(id)) stopGridVideo(id);
@@ -1321,7 +1452,13 @@ function setTimeMachineMode(mode) {
 }
 
 function stopTimelapse() {
-  if (timelapseTimer) { clearInterval(timelapseTimer); timelapseTimer = null; }
+  timelapseRunId += 1;
+  if (timelapseTimer) { clearTimeout(timelapseTimer); timelapseTimer = null; }
+  const overlay = historyOverlay();
+  if (overlay) {
+    overlay.onload = null;
+    overlay.onerror = null;
+  }
   const button = $('#history-timelapse');
   if (button) button.textContent = 'Timelapse';
 }
@@ -1460,23 +1597,54 @@ function showComparison(camera) {
 
 function startTimelapse(camera) {
   if (!focusHistory?.frames?.length) return;
-  if (timelapseTimer) {
+  if (timeMachineMode === 'timelapse') {
     stopTimelapse();
     setTimeMachineMode('history');
     return;
   }
+  stopTimelapse();
   hideComparison();
   destroyVideo();
   setFocusStreamStatus('', false);
   setTimeMachineMode('timelapse');
+  const runId = timelapseRunId;
+  const frames = focusHistory.frames;
   let index = 0;
   const button = $('#history-timelapse');
   if (button) button.textContent = 'Stop timelapse';
-  const advance = () => {
+
+  const step = () => {
+    if (runId !== timelapseRunId || focusedId !== camera.id || timeMachineMode !== 'timelapse') return;
     const overlay = historyOverlay();
-    const frame = focusHistory.frames[index];
+    const frame = frames[index];
     if (!overlay || !frame) { stopTimelapse(); setTimeMachineMode('history'); return; }
-    overlay.onerror = null;
+    const started = performance.now();
+    let settled = false;
+    const nextFrame = frames[index + 1];
+    if (nextFrame) {
+      const preload = new Image();
+      preload.src = nextFrame.imageUrl;
+    }
+
+    const scheduleNext = () => {
+      if (settled || runId !== timelapseRunId || focusedId !== camera.id || timeMachineMode !== 'timelapse') return;
+      settled = true;
+      if (timelapseTimer) { clearTimeout(timelapseTimer); timelapseTimer = null; }
+      overlay.onload = null;
+      overlay.onerror = null;
+      index += 1;
+      if (index >= frames.length) {
+        stopTimelapse();
+        setTimeMachineMode('history');
+        return;
+      }
+      const elapsed = performance.now() - started;
+      timelapseTimer = setTimeout(step, Math.max(0, 260 - elapsed));
+    };
+
+    overlay.onload = scheduleNext;
+    overlay.onerror = scheduleNext;
+    timelapseTimer = setTimeout(scheduleNext, 1500);
     overlay.src = frame.imageUrl;
     overlay.hidden = false;
     focusHistory.index = index;
@@ -1484,14 +1652,10 @@ function startTimelapse(camera) {
     if (scrub) scrub.value = String(index);
     const label = $('#history-current-label');
     if (label) label.textContent = timeLabel(frame.capturedAt);
-    index += 1;
-    if (index >= focusHistory.frames.length) {
-      stopTimelapse();
-      setTimeMachineMode('history');
-    }
+    if (overlay.complete && overlay.naturalWidth > 0) scheduleNext();
   };
-  advance();
-  timelapseTimer = setInterval(advance, 260);
+
+  step();
 }
 
 async function loadTimeMachine(camera) {
@@ -1555,6 +1719,7 @@ function renderPulseEventHud() {
     hud = $('#pulse-event-hud');
   }
   const event = pulseEventById(activePulseEventId);
+  mapEl.classList.toggle('has-pulse-event', Boolean(event));
   if (!event) { hud.hidden = true; hud.innerHTML = ''; return; }
   const memberButtons = (event.cameraIds || []).map((id) => cameraById(id)).filter(Boolean)
     .map((camera) => `<button type="button" class="pulse-event-camera" data-event-camera="${escapeHtml(camera.id)}">${escapeHtml(camera.label)}</button>`).join('');
@@ -1670,6 +1835,7 @@ function openFocus(id, restoreFocusId = null) {
   const camera = cameraById(id);
   if (!camera) return;
   if (!modal.open) focusOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  stopAllGridVideo();
   stopTimelapse();
   destroyVideo();
   focusedId = id;
@@ -1689,8 +1855,8 @@ function openFocus(id, restoreFocusId = null) {
   const pinned = pinnedIds.has(camera.id);
   const initialUpdated = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
   const mediaHtml = camera.videoUrl
-    ? `<video id="focus-video" controls muted playsinline autoplay poster="${imageUrl(camera, 960, true)}"></video><img id="focus-snapshot-fallback" hidden src="${imageUrl(camera, 960, true)}" alt="${escapeHtml(camera.label)}" width="960" height="540">`
-    : `<img id="focus-snapshot" src="${imageUrl(camera, 960, true)}" alt="${escapeHtml(camera.label)}" width="960" height="540">`;
+    ? `<video id="focus-video" controls muted playsinline autoplay poster="${imageUrl(camera)}"></video><img id="focus-snapshot-fallback" hidden alt="${escapeHtml(camera.label)}" width="960" height="540">`
+    : `<img id="focus-snapshot" src="${imageUrl(camera)}" alt="${escapeHtml(camera.label)}" width="960" height="540">`;
 
   modalBody.innerHTML = `<div class="focus-head"><p class="focus-kicker">Camera inspection · ${index >= 0 ? `${index + 1} / ${set.length}` : ''}</p><h2 id="focus-title">${escapeHtml(camera.label)}</h2><div class="focus-meta-row"><span id="focus-updated" class="focus-updated">Loaded ${initialUpdated}</span>${observationCopy}</div></div><div class="focus-media">${mediaHtml}<img id="history-frame" class="history-frame" hidden alt="Historical frame for ${escapeHtml(camera.label)}"><div id="focus-stream-status" class="stream-status" role="status" hidden></div></div><section id="time-machine" class="time-machine" aria-live="polite"><div class="time-machine-empty"><strong>Traffic Time Machine</strong><span>Loading recent history…</span></div></section><div class="focus-actions"><button id="focus-prev" type="button" class="chip" data-focus="${escapeHtml(prev?.id || id)}" data-nav="focus-prev">← Previous</button><button id="refresh-focus" type="button" class="chip">Refresh</button><button id="focus-pin" type="button" class="chip ${pinned ? 'is-pinned' : ''}" data-pin-camera="${escapeHtml(camera.id)}" data-pin-verbose="1" aria-pressed="${pinned}" aria-label="${pinned ? 'Unpin' : 'Pin'} ${escapeHtml(camera.label)}">${pinned ? '★ Pinned' : '☆ Pin'}</button><button id="focus-next" type="button" class="chip" data-focus="${escapeHtml(next?.id || id)}" data-nav="focus-next">Next →</button>${camera.webUrl ? `<a class="chip" href="${escapeHtml(camera.webUrl)}" target="_blank" rel="noopener noreferrer">SDOT page ↗</a>` : ''}<span class="focus-kbd-hint">←/→ switch · R refresh · Esc close</span></div>${nearby ? `<div class="nearby"><p>Nearby cameras</p><div class="nearby-list">${nearby}</div></div>` : ''}`;
 
@@ -1703,7 +1869,7 @@ function openFocus(id, restoreFocusId = null) {
     const snap = $('#focus-snapshot') || $('#focus-snapshot-fallback');
     const vid = $('#focus-video');
     if (timeMachineMode !== 'now') showCurrentFocus(camera);
-    if (snap) snap.src = freshSrc;
+    if (snap && !snap.hidden) snap.src = freshSrc;
     if (vid) {
       vid.poster = freshSrc;
       if (!vid.hidden) setupVideo(camera);
@@ -1825,6 +1991,7 @@ modal.addEventListener('close', () => {
   updateUrl();
   if (focusOpener && focusOpener.isConnected) focusOpener.focus();
   focusOpener = null;
+  if (liveGridEnabled && isTileView()) queueMicrotask(syncLiveGrid);
 });
 
 document.addEventListener('keydown', (event) => {
@@ -1943,7 +2110,7 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) stopAllGridVideo();
   else {
     if (liveGridEnabled && isTileView()) syncLiveGrid();
-    loadPulse(true);
+    loadPulse(false);
   }
 });
 
@@ -1959,10 +2126,12 @@ setInterval(() => {
   }
 }, 30000);
 
-setInterval(() => loadCameras(false), 5 * 60 * 1000);
+setInterval(() => {
+  if (!document.hidden) loadCameras(false);
+}, 5 * 60 * 1000);
 setInterval(() => loadPulse(false), PULSE_REFRESH_MS);
 setInterval(() => {
-  if (activeCollections.includes('recent') || activeCollections.includes('issues')) refilter();
+  if (activeCollections.includes('issues')) refilter();
   else { renderCollections(); updateCounts(); }
 }, 30000);
 
