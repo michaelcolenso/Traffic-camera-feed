@@ -1,25 +1,29 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
-</div>
+# Seattle Traffic Watch
 
-# Run and deploy your AI Studio app
+Edge-rendered Seattle traffic camera dashboard and visual activity monitor running on Cloudflare Workers, D1, and R2 ([cams.hoxel.dev](https://cams.hoxel.dev)).
 
-This contains everything you need to run your app locally.
+## Features
 
-View your app in AI Studio: https://ai.studio/apps/929108da-46e1-42cd-ba64-79af24ee094c
+- **Grid, Wall, Theater, and Map views:** Operator-dense camera monitor grid (`Grid` / `Wall` / `Theater` fullscreen mode with Pacific clock and `S` / `M` / `L` density controls) alongside a clustered MapLibre overview.
+- **Seattle Pulse:** Cron-driven JPEG DC visual fingerprinting stored in D1/R2 (`prototype/vanilla/visual-fingerprint.ts`, `prototype/vanilla/pulse.ts`) with citywide ambient normalization to surface localized visual shifts and nearby correlated areas without external AI inference.
+- **Traffic Time Machine:** 1-hour to 6-hour historical snapshot scrubbing, animated timelapse playback, and interactive Before/After wipe comparison per camera.
+- **In-grid Live Streams & Shareable Commute Walls:** HLS live video playback via `/api/video`, `localStorage` camera pinning, and shareable `?pinned=...&view=wall` links.
 
-## Run Locally
+## Architecture
 
-**Prerequisites:**  Node.js
+- [`wrangler.jsonc`](./wrangler.jsonc): Production Worker configuration (`hoxel-traffic-camera-feed`), static asset directory (`prototype/vanilla/public`), D1 binding (`HISTORY_DB`), R2 binding (`HISTORY_BUCKET`), and 1-minute cron schedule.
+- [`prototype/vanilla/`](./prototype/vanilla): Worker entrypoint (`no-image-transform-worker.ts`), SSR HTML/API router (`worker.ts`), Pulse analyzer (`pulse.ts`), R2/D1 history store (`raw-history.ts`, `history.ts`), JPEG fingerprint extractor (`visual-fingerprint.ts`), and static frontend (`public/benchmark.js`, `public/benchmark.css`, `public/evidence.css`).
+- [`migrations/`](./migrations): D1 schema migrations for historical snapshot metadata and visual fingerprints.
 
+## Development & Verification
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+Prerequisites: Node.js 22+
 
-## Product direction
-
-For a review of the current experience and a set of creative feature concepts, see [Creative Product Ideas](./CREATIVE_IDEAS.md). For a phased delivery roadmap covering every concept, see [Creative Changes Implementation Plan](./IMPLEMENTATION_PLAN.md).
-
+```bash
+npm install
+npm run lint        # TypeScript check (tsc --noEmit)
+npm run build       # Lint + browser module syntax check
+npm run dev         # Local Cloudflare Worker via wrangler dev
+npm run types       # Generate Worker binding types from wrangler.jsonc
+npm run deploy      # Build check + wrangler deploy
+```

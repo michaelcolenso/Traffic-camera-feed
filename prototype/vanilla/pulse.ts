@@ -9,7 +9,7 @@ type PulseD1Database = {
 
 export type PulseBindings = { HISTORY_DB?: PulseD1Database };
 
-type SnapshotRow = {
+export type SnapshotRow = {
   camera_id: string;
   camera_label: string;
   captured_at: number;
@@ -28,10 +28,31 @@ type Severity = 'low' | 'moderate' | 'high';
 type ObservationState = 'insufficient_data' | 'baseline' | 'changing' | 'persistent' | 'recovering';
 type ChangeType = 'scene_shift' | 'brightness_shift' | 'visibility_shift' | 'high_visual_activity' | 'persistent_change' | 'stable';
 
+type RawFrameMetrics = {
+  spatialDifference: number;
+  brightnessDelta: number;
+  contrastDelta: number;
+};
+
+type AmbientOffsets = RawFrameMetrics;
+
 type FrameMetrics = {
   pixelDifference: number;
   brightnessDelta: number;
   contrastDelta: number;
+};
+
+type BaselineData = {
+  pixels: number[];
+  mean: number;
+  contrast: number;
+  row: SnapshotRow;
+};
+
+type PreparedCamera = {
+  rows: SnapshotRow[];
+  baseline: BaselineData | null;
+  rawComparisons: Array<{ row: SnapshotRow; raw: RawFrameMetrics | null }>;
 };
 
 type Observation = {
@@ -84,9 +105,15 @@ type CorrelatedEvent = {
 const DEFAULT_WINDOW_MINUTES = 60;
 const MAX_WINDOW_MINUTES = 360;
 const MAX_LIMIT = 24;
-const MIN_SURFACED_SCORE = 25;
+const MIN_SURFACED_SCORE = 40;
+const MIN_ACTIVE_SCORE = 45;
+const MIN_CORRELATE_SCORE = 48;
+const MIN_AMBIENT_CAMERAS = 10;
+const MAX_AMBIENT_SPATIAL_OFFSET = 0.05;
+const RECENT_SLOTS = 4;
 const CORRELATION_RADIUS_KM = 1.4;
 const CORRELATION_WINDOW_MS = 10 * 60 * 1000;
+const ZERO_AMBIENT: AmbientOffsets = { spatialDifference: 0, brightnessDelta: 0, contrastDelta: 0 };
 
 function json(data: unknown, init: ResponseInit = {}): Response {
   const headers = new Headers(init.headers);
@@ -132,7 +159,11 @@ function median(values: number[]): number {
   return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
 }
 
-function baselineFingerprint(rows: SnapshotRow[]): { pixels: number[]; mean: number; contrast: number; row: SnapshotRow } | null {
+function meanOf(values: number[]): number {
+  return values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : 0;
+}
+
+function baselineFingerprint(rows: SnapshotRow[]): BaselineData | null {
   const usable = rows.map((row) => ({ row, pixels: decodeFingerprint(row.visual_fingerprint) })).filter((item): item is { row: SnapshotRow; pixels: number[] } => Boolean(item.pixels));
   if (usable.length < 3) return null;
   const length = usable[0].pixels.length;
@@ -152,21 +183,77 @@ function baselineFingerprint(rows: SnapshotRow[]): { pixels: number[]; mean: num
   };
 }
 
-function compareFrame(row: SnapshotRow, baseline: { pixels: number[]; mean: number; contrast: number }): FrameMetrics | null {
+function compareFrame(row: SnapshotRow, baseline: BaselineData): RawFrameMetrics | null {
   const pixels = decodeFingerprint(row.visual_fingerprint);
   if (!pixels || pixels.length !== baseline.pixels.length) return null;
-  const pixelDifference = pixels.reduce((sum, value, index) => sum + Math.abs(value - baseline.pixels[index]), 0) / (pixels.length * 255);
+  const rowMean = meanOf(pixels);
+  const baseMean = meanOf(baseline.pixels);
+  const spatialDifference = pixels.reduce((sum, value, index) => {
+    const centeredRow = value - rowMean;
+    const centeredBase = baseline.pixels[index] - baseMean;
+    return sum + Math.abs(centeredRow - centeredBase);
+  }, 0) / (pixels.length * 255);
   const brightnessDelta = ((Number(row.mean_luma) || 0) - baseline.mean) / 255;
   const contrastDelta = ((Number(row.visual_contrast) || 0) - baseline.contrast) / 128;
   return {
-    pixelDifference: Number(pixelDifference.toFixed(4)),
-    brightnessDelta: Number(brightnessDelta.toFixed(4)),
-    contrastDelta: Number(contrastDelta.toFixed(4)),
+    spatialDifference,
+    brightnessDelta,
+    contrastDelta,
   };
 }
 
+function normalizeFrameMetrics(raw: RawFrameMetrics | null, ambient: AmbientOffsets): FrameMetrics | null {
+  if (!raw) return null;
+  return {
+    pixelDifference: Number(Math.max(0, raw.spatialDifference - ambient.spatialDifference).toFixed(4)),
+    brightnessDelta: Number((raw.brightnessDelta - ambient.brightnessDelta).toFixed(4)),
+    contrastDelta: Number((raw.contrastDelta - ambient.contrastDelta).toFixed(4)),
+  };
+}
+
+function prepareCamera(rows: SnapshotRow[]): PreparedCamera | null {
+  if (rows.length < 2) return null;
+  const visualRows = rows.filter((row) => row.visual_fingerprint);
+  const recentCount = Math.min(RECENT_SLOTS, Math.max(0, visualRows.length - 3));
+  const baselineRows = recentCount > 0 ? visualRows.slice(0, -recentCount) : visualRows;
+  const recent = recentCount > 0 ? visualRows.slice(-recentCount) : [];
+  const baseline = baselineFingerprint(baselineRows);
+  const rawComparisons = baseline ? recent.map((row) => ({ row, raw: compareFrame(row, baseline) })) : [];
+  return { rows, baseline, rawComparisons };
+}
+
+function computeAmbientBySlot(prepared: PreparedCamera[]): AmbientOffsets[] {
+  const slots = Array.from({ length: RECENT_SLOTS }, () => ({
+    spatial: [] as number[],
+    brightness: [] as number[],
+    contrast: [] as number[],
+  }));
+
+  for (const entry of prepared) {
+    if (!entry.baseline || !entry.rawComparisons.length) continue;
+    const count = entry.rawComparisons.length;
+    for (let index = 0; index < count; index += 1) {
+      const offsetFromEnd = count - 1 - index;
+      const raw = entry.rawComparisons[index].raw;
+      if (!raw || offsetFromEnd < 0 || offsetFromEnd >= RECENT_SLOTS) continue;
+      slots[offsetFromEnd].spatial.push(raw.spatialDifference);
+      slots[offsetFromEnd].brightness.push(raw.brightnessDelta);
+      slots[offsetFromEnd].contrast.push(raw.contrastDelta);
+    }
+  }
+
+  return slots.map((slot) => {
+    if (slot.brightness.length < MIN_AMBIENT_CAMERAS) return ZERO_AMBIENT;
+    return {
+      spatialDifference: Math.min(MAX_AMBIENT_SPATIAL_OFFSET, Math.max(0, median(slot.spatial))),
+      brightnessDelta: median(slot.brightness),
+      contrastDelta: median(slot.contrast),
+    };
+  });
+}
+
 function isMeaningfulChange(metrics: FrameMetrics | null): boolean {
-  return Boolean(metrics && (metrics.pixelDifference >= 0.08 || Math.abs(metrics.brightnessDelta) >= 0.1 || metrics.contrastDelta <= -0.15));
+  return Boolean(metrics && (metrics.pixelDifference >= 0.09 || Math.abs(metrics.brightnessDelta) >= 0.16 || metrics.contrastDelta <= -0.2));
 }
 
 function confidenceBand(value: number): ConfidenceBand {
@@ -181,7 +268,14 @@ function severityBand(value: number): Severity {
   return 'low';
 }
 
-function deriveObservation(rows: SnapshotRow[], now: number, windowMinutes: number): Observation | null {
+function deriveObservation(
+  entry: PreparedCamera,
+  now: number,
+  windowMinutes: number,
+  ambientBySlot: AmbientOffsets[],
+  hasVisualCoverage: boolean,
+): Observation | null {
+  const { rows, baseline, rawComparisons } = entry;
   if (rows.length < 2) return null;
   const latest = rows[rows.length - 1];
   const transitions = rows.slice(1).reduce((sum, row, index) => sum + (row.sha256 !== rows[index].sha256 ? 1 : 0), 0);
@@ -191,13 +285,9 @@ function deriveObservation(rows: SnapshotRow[], now: number, windowMinutes: numb
   const ageMinutes = Math.max(0, (now - latest.captured_at) / 60000);
   const freshness = Math.max(0, 1 - ageMinutes / 20);
 
-  const visualRows = rows.filter((row) => row.visual_fingerprint);
-  const recentCount = Math.min(4, Math.max(0, visualRows.length - 3));
-  const baselineRows = recentCount > 0 ? visualRows.slice(0, -recentCount) : visualRows;
-  const recent = recentCount > 0 ? visualRows.slice(-recentCount) : [];
-  const baseline = baselineFingerprint(baselineRows);
-
   if (!baseline) {
+    // When visual fingerprints exist across the catalog, suppress un-fingerprinted SHA-256 timestamp churn.
+    if (hasVisualCoverage) return null;
     const confidenceScore = Math.min(0.72, rows.length / 10);
     const confidence = confidenceBand(confidenceScore);
     if (confidence === 'low' || transitions < 2 || uniqueScenes < 2) return null;
@@ -238,7 +328,13 @@ function deriveObservation(rows: SnapshotRow[], now: number, windowMinutes: numb
     };
   }
 
-  const comparisons = recent.map((row) => ({ row, metrics: compareFrame(row, baseline) }));
+  const visualRows = rows.filter((row) => row.visual_fingerprint);
+  const comparisonCount = rawComparisons.length;
+  const comparisons = rawComparisons.map((item, index) => {
+    const offsetFromEnd = comparisonCount - 1 - index;
+    const ambient = ambientBySlot[offsetFromEnd] ?? ZERO_AMBIENT;
+    return { row: item.row, metrics: normalizeFrameMetrics(item.raw, ambient) };
+  });
   const changed = comparisons.map((item) => isMeaningfulChange(item.metrics));
   let persistenceSamples = 0;
   for (let index = changed.length - 1; index >= 0 && changed[index]; index -= 1) persistenceSamples += 1;
@@ -250,6 +346,9 @@ function deriveObservation(rows: SnapshotRow[], now: number, windowMinutes: numb
   else if (latestChanged) state = 'changing';
   else if (previousChanged) state = 'recovering';
 
+  // Only surface cameras actively exhibiting visual change in the newest capture.
+  if (state !== 'changing' && state !== 'persistent') return null;
+
   const sampleConfidence = Math.min(1, visualRows.length / 8);
   const persistenceConfidence = Math.min(1, Math.max(1, persistenceSamples) / 3);
   const confidenceScore = Math.min(1, sampleConfidence * (0.72 + persistenceConfidence * 0.28));
@@ -259,51 +358,41 @@ function deriveObservation(rows: SnapshotRow[], now: number, windowMinutes: numb
   const pixel = latestMetrics?.pixelDifference ?? 0;
   const brightness = latestMetrics?.brightnessDelta ?? 0;
   const contrast = latestMetrics?.contrastDelta ?? 0;
-  const magnitude = Math.max(pixel / 0.2, Math.abs(brightness) / 0.2, Math.max(0, -contrast) / 0.3);
+  const magnitude = Math.max(pixel / 0.18, Math.abs(brightness) / 0.28, Math.max(0, -contrast) / 0.32);
   const severity = severityBand(Math.min(1, magnitude));
 
-  let changeType: ChangeType = 'stable';
+  let changeType: ChangeType;
   let direction: Observation['direction'];
-  let headline = 'Stable recent view';
-  let detail = 'No strong visual change detected';
+  let headline: string;
+  let detail: string;
 
-  if (state === 'recovering') {
-    changeType = 'scene_shift';
-    direction = 'recovering';
-    headline = 'Returning toward recent baseline';
-    detail = 'Recent visual change is no longer present in the newest capture';
-  } else if (state === 'persistent') {
+  if (state === 'persistent') {
     changeType = 'persistent_change';
     headline = 'Persistent visual change';
     detail = `Different from baseline across ${persistenceSamples} consecutive captures`;
-  } else if (Math.abs(brightness) >= 0.12) {
-    changeType = 'brightness_shift';
-    direction = brightness > 0 ? 'up' : 'down';
-    headline = brightness > 0 ? 'Scene became materially brighter' : 'Scene became materially darker';
-    detail = `Brightness shifted ${Math.round(Math.abs(brightness) * 100)}% from the recent baseline`;
-  } else if (contrast <= -0.16) {
-    changeType = 'visibility_shift';
-    direction = 'down';
-    headline = 'Visibility or contrast dropped';
-    detail = `Contrast is ${Math.round(Math.abs(contrast) * 100)}% below the recent baseline`;
-  } else if (pixel >= 0.1) {
+  } else if (pixel >= 0.09) {
     changeType = 'scene_shift';
     headline = pixel >= 0.16 ? 'Large visual change' : 'Scene shifted from recent baseline';
     detail = `Visual difference is ${Math.round(pixel * 100)}% from the recent baseline`;
-  } else if (transitions >= 5 && transitionRate >= 0.35) {
-    changeType = 'high_visual_activity';
-    headline = 'Repeated scene changes';
-    detail = `${transitions} scene transitions in the recent window`;
+  } else if (Math.abs(brightness) >= 0.16) {
+    changeType = 'brightness_shift';
+    direction = brightness > 0 ? 'up' : 'down';
+    headline = brightness > 0 ? 'Scene became materially brighter' : 'Scene became materially darker';
+    detail = `Brightness shifted ${Math.round(Math.abs(brightness) * 100)}% beyond ambient lighting`;
+  } else if (contrast <= -0.2) {
+    changeType = 'visibility_shift';
+    direction = 'down';
+    headline = 'Visibility or contrast dropped';
+    detail = `Contrast is ${Math.round(Math.abs(contrast) * 100)}% below recent ambient conditions`;
+  } else {
+    return null;
   }
 
-  if (changeType === 'stable' && state === 'baseline') return null;
-
-  const stateBoost = state === 'persistent' ? 22 : state === 'changing' ? 12 : state === 'recovering' ? 5 : 0;
+  const stateBoost = state === 'persistent' ? 22 : 12;
   const severityBoost = severity === 'high' ? 28 : severity === 'moderate' ? 18 : 8;
   const persistenceBoost = Math.min(18, persistenceSamples * 6);
   const confidenceBoost = confidence === 'high' ? 16 : 10;
-  const churnBoost = Math.min(8, transitionRate * 12);
-  const score = Math.round(Math.min(100, stateBoost + severityBoost + persistenceBoost + confidenceBoost + freshness * 8 + churnBoost + corridor.weight));
+  const score = Math.round(Math.min(100, stateBoost + severityBoost + persistenceBoost + confidenceBoost + freshness * 8 + corridor.weight));
   if (score < MIN_SURFACED_SCORE) return null;
 
   let firstObservedAt: number | null = null;
@@ -364,7 +453,13 @@ function haversineKm(a: Observation, b: Observation): number {
 }
 
 function correlate(items: Observation[]): CorrelatedEvent[] {
-  const eligible = items.filter((item) => item.latitude != null && item.longitude != null && item.confidence !== 'low' && item.score >= 35);
+  const eligible = items.filter((item) => (
+    item.latitude != null
+    && item.longitude != null
+    && item.confidence !== 'low'
+    && item.score >= MIN_CORRELATE_SCORE
+    && (item.persistenceSamples >= 2 || item.severity !== 'low')
+  ));
   const used = new Set<string>();
   const events: CorrelatedEvent[] = [];
   for (const anchor of eligible) {
@@ -395,6 +490,56 @@ function correlate(items: Observation[]): CorrelatedEvent[] {
   return events.sort((a, b) => b.cameraCount - a.cameraCount || b.lastObservedAt - a.lastObservedAt).slice(0, 8);
 }
 
+export function analyzePulseSnapshots(
+  grouped: Map<string, SnapshotRow[]>,
+  now: number,
+  windowMinutes = DEFAULT_WINDOW_MINUTES,
+  limit = 12,
+) {
+  const prepared = [...grouped.values()]
+    .map((rows) => prepareCamera(rows))
+    .filter((entry): entry is PreparedCamera => Boolean(entry));
+  const ambientBySlot = computeAmbientBySlot(prepared);
+  const hasVisualCoverage = prepared.some((entry) => entry.baseline !== null);
+
+  const all = prepared
+    .map((entry) => deriveObservation(entry, now, windowMinutes, ambientBySlot, hasVisualCoverage))
+    .filter((item): item is Observation => Boolean(item))
+    .sort((a, b) => b.score - a.score || b.persistenceSamples - a.persistenceSamples || b.capturedAt - a.capturedAt);
+  const items = all.slice(0, limit);
+  const events = correlate(all);
+  const active = all.filter((item) => item.score >= MIN_ACTIVE_SCORE).length;
+  const top = all.slice(0, Math.min(10, all.length));
+  const pulseScore = top.length ? Math.round(top.reduce((sum, item) => sum + item.score, 0) / top.length) : 0;
+  const state = events.length >= 3 || pulseScore >= 65 ? 'high activity' : events.length || pulseScore >= 40 ? 'active' : pulseScore >= 20 ? 'some movement' : 'quiet';
+  const observationIndex = all.map((item) => ({
+    cameraId: item.cameraId,
+    capturedAt: item.capturedAt,
+    score: item.score,
+    reason: item.reason,
+    state: item.state,
+    severity: item.severity,
+    confidence: item.confidence,
+    display: item.display,
+  }));
+
+  return {
+    generatedAt: now,
+    windowMinutes,
+    pulseScore,
+    state,
+    activeCameras: active,
+    camerasAnalyzed: grouped.size,
+    observationCount: all.length,
+    eventCount: events.length,
+    ambientBrightnessDelta: Number((ambientBySlot[0]?.brightnessDelta ?? 0).toFixed(4)),
+    methodology: 'Ranks deterministic visual observations using recent camera baselines normalized against citywide ambient lighting shifts, plus persistence, severity, confidence and freshness. Nearby qualifying observations may be correlated. It does not infer crashes, congestion, weather, incidents or causes.',
+    observationIndex,
+    events,
+    items,
+  };
+}
+
 export async function handlePulseRequest(request: Request, url: URL, env: PulseBindings): Promise<Response | null> {
   if (url.pathname !== '/api/pulse') return null;
   if (request.method !== 'GET') return new Response('Method not allowed', { status: 405, headers: { Allow: 'GET' } });
@@ -418,39 +563,5 @@ export async function handlePulseRequest(request: Request, url: URL, env: PulseB
     grouped.set(row.camera_id, rows);
   }
 
-  const all = [...grouped.values()]
-    .map((rows) => deriveObservation(rows, now, windowMinutes))
-    .filter((item): item is Observation => Boolean(item))
-    .sort((a, b) => b.score - a.score || b.persistenceSamples - a.persistenceSamples || b.capturedAt - a.capturedAt);
-  const items = all.slice(0, limit);
-  const events = correlate(all);
-  const active = all.filter((item) => item.score >= 35).length;
-  const top = all.slice(0, Math.min(10, all.length));
-  const pulseScore = top.length ? Math.round(top.reduce((sum, item) => sum + item.score, 0) / top.length) : 0;
-  const state = events.length >= 3 || pulseScore >= 65 ? 'high activity' : events.length || pulseScore >= 40 ? 'active' : pulseScore >= 20 ? 'some movement' : 'quiet';
-  const observationIndex = all.map((item) => ({
-    cameraId: item.cameraId,
-    capturedAt: item.capturedAt,
-    score: item.score,
-    reason: item.reason,
-    state: item.state,
-    severity: item.severity,
-    confidence: item.confidence,
-    display: item.display,
-  }));
-
-  return json({
-    generatedAt: now,
-    windowMinutes,
-    pulseScore,
-    state,
-    activeCameras: active,
-    camerasAnalyzed: grouped.size,
-    observationCount: all.length,
-    eventCount: events.length,
-    methodology: 'Ranks deterministic visual observations using recent camera baselines, persistence, severity, confidence and freshness. Nearby qualifying observations may be correlated. It does not infer crashes, congestion, weather, incidents or causes.',
-    observationIndex,
-    events,
-    items,
-  });
+  return json(analyzePulseSnapshots(grouped, now, windowMinutes, limit));
 }

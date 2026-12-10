@@ -81,9 +81,55 @@ function loadPinned() {
     return [];
   }
 }
+let sharedPinsMode = false;
+let shareCopied = false;
+let shareCopiedTimer = null;
+let hasUrlDensity = false;
 const pinnedIds = new Set(loadPinned());
 function savePinned() {
+  if (sharedPinsMode) return;
   try { localStorage.setItem(PIN_STORAGE_KEY, JSON.stringify([...pinnedIds])); } catch {}
+}
+function buildShareWallUrl() {
+  const params = new URLSearchParams();
+  params.set('view', view === 'map' ? 'map' : 'wall');
+  params.set('collections', 'pinned');
+  if (pinnedIds.size) params.set('pinned', [...pinnedIds].join(','));
+  if (wallDensity !== 'm') params.set('density', wallDensity);
+  return `${location.origin}${location.pathname}?${params}`;
+}
+async function copyShareWallUrl() {
+  const shareUrl = buildShareWallUrl();
+  let copied = false;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      copied = true;
+    } catch {}
+  }
+  if (!copied) {
+    try {
+      const area = document.createElement('textarea');
+      area.value = shareUrl;
+      area.setAttribute('readonly', '');
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.appendChild(area);
+      area.select();
+      document.execCommand('copy');
+      area.remove();
+      copied = true;
+    } catch {}
+  }
+  if (copied) {
+    shareCopied = true;
+    clearTimeout(shareCopiedTimer);
+    shareCopiedTimer = setTimeout(() => {
+      shareCopied = false;
+      renderCollections();
+    }, 2000);
+    renderCollections();
+  }
 }
 
 const $ = (selector) => document.querySelector(selector);
@@ -183,6 +229,7 @@ function togglePin(id) {
   if (activeCollections.includes('pinned')) refilter();
   else {
     renderCollections();
+    if (sharedPinsMode) updateUrl();
     if (!settings.hidden) renderDiagnostics();
     if (view === 'map') renderMapMarkers();
   }
@@ -227,6 +274,11 @@ function renderEmptyState() {
     return;
   }
   const query = search.value.trim();
+  if (!catalogReady && (activeCollections.length || query)) {
+    empty.innerHTML = '<strong>Loading cameras…</strong><p>Fetching full Seattle camera catalog.</p>';
+    empty.hidden = false;
+    return;
+  }
   const labels = activeCollections.map((id) => COLLECTION_LABELS[id] || id);
   const parts = [];
   if (query) parts.push(`search "${query}"`);
@@ -408,7 +460,14 @@ function renderCollections() {
     const active = activeCollections.includes(id);
     if (!count && CONDITIONAL_COLLECTIONS.has(id) && !active) return '';
     const prefix = id === 'pinned' ? '★ ' : '';
-    return `<button class="chip ${active ? 'active' : ''}" type="button" data-collection="${id}" title="${escapeHtml(description)}" aria-pressed="${active}">${prefix}${escapeHtml(label)} <span>${count}</span></button>`;
+    let chipHtml = `<button class="chip ${active ? 'active' : ''}" type="button" data-collection="${id}" title="${escapeHtml(description)}" aria-pressed="${active}">${prefix}${escapeHtml(label)} <span>${count}</span></button>`;
+    if (id === 'pinned' && pinnedIds.size > 0) {
+      chipHtml += `<button class="chip share-pinned ${shareCopied ? 'is-copied' : ''}" type="button" data-share-pinned title="Copy a shareable Wall link for these pinned cameras">${shareCopied ? 'Copied!' : 'Share wall'}</button>`;
+      if (sharedPinsMode) {
+        chipHtml += '<button class="chip save-shared-pins" type="button" data-save-shared-pins title="Save these shared cameras as your pinned list in this browser">Save pins</button>';
+      }
+    }
+    return chipHtml;
   }).join('');
   collectionsEl.innerHTML = chips
     + (activeCollections.length ? '<button class="chip" type="button" data-clear-collections>Clear all</button>' : '')
@@ -475,8 +534,14 @@ function updateUrl() {
   if (search.value) params.set('q', search.value);
   if (activeCollections.length) params.set('collections', activeCollections.join(','));
   if (collectionMode === 'any') params.set('filterMode', 'any');
+  if (pinnedIds.size > 0 && (sharedPinsMode || activeCollections.includes('pinned'))) {
+    params.set('pinned', [...pinnedIds].join(','));
+  }
   if (focusedId) params.set('camera', focusedId);
   if (view === 'map' || view === 'wall') params.set('view', view);
+  if ((hasUrlDensity || sharedPinsMode) && view === 'wall' && wallDensity !== 'm') {
+    params.set('density', wallDensity);
+  }
   history.replaceState(null, '', `${location.pathname}${params.size ? `?${params}` : ''}`);
 }
 function hydrateUrl() {
@@ -484,10 +549,25 @@ function hydrateUrl() {
   search.value = params.get('q') || '';
   if (searchClear) searchClear.hidden = !search.value;
   activeCollections = (params.get('collections') || '').split(',').filter((id) => COLLECTIONS.some(([known]) => known === id));
+  const pinnedParam = params.get('pinned');
+  if (pinnedParam) {
+    const urlPins = [...new Set(pinnedParam.split(',').map((id) => id.trim()).filter(Boolean))].slice(0, 50);
+    if (urlPins.length) {
+      pinnedIds.clear();
+      urlPins.forEach((id) => pinnedIds.add(id));
+      sharedPinsMode = true;
+      if (!params.has('collections')) activeCollections = ['pinned'];
+    }
+  }
   collectionMode = params.get('filterMode') === 'any' ? 'any' : 'all';
   focusedId = params.get('camera');
   const v = params.get('view');
   view = v === 'map' ? 'map' : v === 'wall' ? 'wall' : 'grid';
+  const densityParam = params.get('density');
+  if (densityParam === 's' || densityParam === 'm' || densityParam === 'l') {
+    wallDensity = densityParam;
+    hasUrlDensity = true;
+  }
 }
 
 function updateWallClock() {
@@ -510,12 +590,15 @@ function syncWallClock() {
   }
 }
 
-function setWallDensity(next) {
+function setWallDensity(next, persist = true) {
   if (next !== 's' && next !== 'm' && next !== 'l') return;
   wallDensity = next;
-  saveWallDensity(next);
+  if (persist) {
+    hasUrlDensity = false;
+    saveWallDensity(next);
+  }
   document.body.dataset.wallDensity = next;
-  document.querySelectorAll('[data-wall-density]').forEach((btn) => {
+  document.querySelectorAll('button[data-wall-density]').forEach((btn) => {
     const active = btn.dataset.wallDensity === next;
     btn.classList.toggle('active', active);
     btn.setAttribute('aria-pressed', String(active));
@@ -526,6 +609,7 @@ function setWallDensity(next) {
       visible = target;
       renderGrid(false);
     }
+    updateUrl();
   }
 }
 
@@ -1730,6 +1814,14 @@ searchClear?.addEventListener('click', () => {
 collectionsEl.addEventListener('click', (event) => {
   const button = event.target.closest('button');
   if (!button) return;
+  if (button.dataset.sharePinned !== undefined) { copyShareWallUrl(); return; }
+  if (button.dataset.saveSharedPins !== undefined) {
+    sharedPinsMode = false;
+    savePinned();
+    updateUrl();
+    renderCollections();
+    return;
+  }
   if (button.dataset.liveGrid !== undefined) { setLiveGrid(!liveGridEnabled); return; }
   if (button.dataset.clearCollections !== undefined) activeCollections = [];
   else if (button.dataset.collection) {
@@ -1751,7 +1843,7 @@ $('#grid-view').addEventListener('click', () => setView('grid'));
 $('#wall-view')?.addEventListener('click', () => setView('wall'));
 $('#map-view').addEventListener('click', () => setView('map'));
 document.querySelectorAll('[data-mobile-view]').forEach((button) => button.addEventListener('click', () => setView(button.dataset.mobileView)));
-document.querySelectorAll('[data-wall-density]').forEach((button) => button.addEventListener('click', () => setWallDensity(button.dataset.wallDensity)));
+document.querySelectorAll('button[data-wall-density]').forEach((button) => button.addEventListener('click', () => setWallDensity(button.dataset.wallDensity)));
 $('#theater-toggle')?.addEventListener('click', () => setTheater(!theaterActive, true));
 $('#exit-theater')?.addEventListener('click', () => setTheater(false, true));
 $('#theater-live-grid')?.addEventListener('click', () => setLiveGrid(!liveGridEnabled));
@@ -1812,9 +1904,9 @@ setInterval(() => {
 hydrateUrl();
 syncCollectionModeUi();
 syncSourceControls();
-setWallDensity(wallDensity);
+setWallDensity(wallDensity, !hasUrlDensity);
 const hydratedViewport = hydrateServerGrid();
-if (!hydratedViewport && catalogReady) refilter();
+if (!hydratedViewport) refilter();
 setView(view);
 const hydratePulse = () => loadPulse(false);
 const hydrateCatalog = async () => {

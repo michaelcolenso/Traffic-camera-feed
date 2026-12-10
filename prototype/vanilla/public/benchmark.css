@@ -70,7 +70,7 @@ button, input { font: inherit; color: inherit; }
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
-  min-height: 3.25rem;
+  height: 3.25rem;
   padding: 0.5rem clamp(0.75rem, 2vw, 1.25rem);
   background: var(--ground);
   border-bottom: 1px solid var(--rule);
@@ -79,9 +79,11 @@ button, input { font: inherit; color: inherit; }
 .brand {
   display: flex;
   align-items: baseline;
-  gap: 0.85rem;
+  gap: 0.75rem;
+  flex: 1 1 auto;
   min-width: 0;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow: hidden;
 }
 
 .brand-line {
@@ -89,6 +91,7 @@ button, input { font: inherit; color: inherit; }
   align-items: center;
   gap: 0.45rem;
   min-width: 0;
+  flex-shrink: 0;
 }
 
 h1 {
@@ -118,6 +121,9 @@ h1 {
   color: var(--ink-muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .header-actions {
@@ -521,8 +527,10 @@ h1 {
   min-height: 2.75rem;
   overflow-x: auto;
   padding: 0.35rem clamp(0.75rem, 2vw, 1.25rem);
-  scrollbar-width: thin;
+  scrollbar-width: none;
 }
+
+.collections::-webkit-scrollbar { display: none; }
 
 .collections .chip {
   border-color: transparent;
@@ -559,6 +567,24 @@ h1 {
   color: var(--error);
 }
 
+.collections .chip.share-pinned,
+.collections .chip.save-shared-pins {
+  border-color: var(--rule-strong);
+  background: var(--surface);
+  color: var(--ink-2);
+}
+
+.collections .chip.share-pinned.is-copied {
+  border-color: var(--warn);
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.collections .chip.save-shared-pins {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
 .live-grid-toggle {
   margin-left: auto;
   border-color: var(--rule-strong) !important;
@@ -589,6 +615,7 @@ h1 {
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
+  min-height: 2.25rem;
   padding: 0.35rem clamp(0.75rem, 2vw, 1.25rem) 0.5rem;
   border-top: 1px solid var(--rule);
   font-family: var(--mono);
@@ -1388,7 +1415,7 @@ dialog::backdrop {
 }
 
 @media (max-width: 960px) {
-  .topbar { flex-wrap: wrap; gap: 0.55rem; }
+  .topbar { height: auto; min-height: 3.25rem; flex-wrap: wrap; gap: 0.55rem; }
   .brand .sub { display: none; }
   .header-actions { flex: 1; justify-content: flex-end; }
   .search-wrap { flex: 1; }
@@ -1521,6 +1548,7 @@ body.is-wall[data-wall-density="m"] { --wall-tile: 236px; }
 body.is-wall[data-wall-density="l"] { --wall-tile: 340px; }
 
 body.is-wall .topbar {
+  height: 2.75rem;
   min-height: 2.75rem;
   padding: 0.3rem 0.75rem;
 }
@@ -1704,6 +1732,9 @@ body.is-theater .mobile-dock {
 }
 
 @media (max-width: 640px) {
+  body.is-wall .topbar {
+    height: auto;
+  }
   body.is-wall .header-actions {
     display: flex;
     align-items: center;

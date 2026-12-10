@@ -1,8 +1,6 @@
 {
   "compilerOptions": {
     "target": "ES2022",
-    "experimentalDecorators": true,
-    "useDefineForClassFields": false,
     "module": "ESNext",
     "lib": [
       "ES2022",
@@ -14,13 +12,18 @@
     "isolatedModules": true,
     "moduleDetection": "force",
     "allowJs": true,
-    "jsx": "react-jsx",
-    "paths": {
-      "@/*": [
-        "./*"
-      ]
-    },
     "allowImportingTsExtensions": true,
     "noEmit": true
-  }
+  },
+  "include": [
+    "prototype/vanilla/**/*.ts",
+    "prototype/vanilla/**/*.d.ts",
+    "prototype/vanilla/public/benchmark.js",
+    "tests/**/*.mjs"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "workers"
+  ]
 }
