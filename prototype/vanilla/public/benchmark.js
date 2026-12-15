@@ -54,6 +54,7 @@ let camerasByIncident = new Map();
 let activeIncidentId = null;
 let showScheduledIncidents = false;
 let focusOpener = null;
+let lastCollectionsHtml = '';
 const PULSE_REFRESH_MS = 60000;
 const INCIDENTS_REFRESH_MS = 60000;
 const SEVERITY_RANK = { high: 3, moderate: 2, low: 1 };
@@ -261,12 +262,35 @@ function shortIncidentKind(kind) {
 function computeIncidentJoins() {
   incidentsByCamera = new Map();
   camerasByIncident = new Map();
+  if (!incidents.length || !cameras.length) return;
   const geocoded = cameras.filter((camera) => Number.isFinite(camera.lat) && Number.isFinite(camera.lng));
+  if (!geocoded.length) return;
   for (const incident of incidents) {
     if (!incident.activeNow) continue;
     const radiusKm = incident.source === 'wsdot' ? 1.5 : 1.2;
+    const latPad = radiusKm / 110;
+    const lngPad = radiusKm / 70;
+    let minLat = Number.isFinite(incident.lat) ? incident.lat : Infinity;
+    let maxLat = Number.isFinite(incident.lat) ? incident.lat : -Infinity;
+    let minLng = Number.isFinite(incident.lng) ? incident.lng : Infinity;
+    let maxLng = Number.isFinite(incident.lng) ? incident.lng : -Infinity;
+    if (Array.isArray(incident.line)) {
+      for (const pt of incident.line) {
+        if (!Array.isArray(pt) || pt.length < 2) continue;
+        if (pt[0] < minLng) minLng = pt[0];
+        if (pt[0] > maxLng) maxLng = pt[0];
+        if (pt[1] < minLat) minLat = pt[1];
+        if (pt[1] > maxLat) maxLat = pt[1];
+      }
+    }
+    if (!Number.isFinite(minLat) || !Number.isFinite(minLng)) continue;
+    minLat -= latPad;
+    maxLat += latPad;
+    minLng -= lngPad;
+    maxLng += lngPad;
     const nearby = [];
     for (const camera of geocoded) {
+      if (camera.lat < minLat || camera.lat > maxLat || camera.lng < minLng || camera.lng > maxLng) continue;
       const distanceKm = incidentDistanceKm(incident, camera.lat, camera.lng);
       if (distanceKm <= radiusKm) nearby.push({ camera, distanceKm });
     }
@@ -321,17 +345,22 @@ function scheduleHealthRender() {
   if (healthRenderTimer) return;
   healthRenderTimer = setTimeout(() => {
     healthRenderTimer = null;
-    renderCollections();
-    updateCounts();
+    if (catalogReady) {
+      renderCollections();
+      updateCounts();
+    }
     if (!settings.hidden) renderDiagnostics();
   }, 120);
 }
 function noteHealth(camera, kind) {
   const current = getHealth(camera);
+  const hadError = Boolean(current.lastImageError || current.lastStreamError);
   if (kind === 'refresh') health.set(camera.id, { ...current, lastImageRefresh: Date.now(), lastImageError: undefined });
   if (kind === 'image-error') health.set(camera.id, { ...current, lastImageError: Date.now() });
   if (kind === 'stream-error') health.set(camera.id, { ...current, lastStreamError: Date.now() });
-  scheduleHealthRender();
+  if (kind !== 'refresh' || hadError || !settings.hidden) {
+    scheduleHealthRender();
+  }
 }
 
 function matchesCollection(camera, id) {
@@ -481,6 +510,7 @@ function updateObservationBadges() {
 }
 function setCardOffline(cardEl, camera, offline) {
   if (!cardEl || !camera) return;
+  if (!offline && !cardEl.classList.contains('is-offline')) return;
   const shell = cardEl.querySelector('.image-shell');
   const img = shell?.querySelector('img');
   cardEl.classList.toggle('is-offline', offline);
@@ -578,8 +608,26 @@ function hydrateServerGrid() {
 }
 
 function renderCollections() {
+  const counts = Object.create(null);
+  for (const [id] of COLLECTIONS) counts[id] = 0;
+  for (const camera of cameras) {
+    const h = health.get(camera.id);
+    if ((incidentsByCamera.get(camera.id)?.length || 0) > 0) counts.incidents += 1;
+    if (pinnedIds.has(camera.id)) counts.pinned += 1;
+    if (pulseByCamera.has(camera.id)) counts.unusual += 1;
+    if (camera.videoUrl) counts.live += 1;
+    const cols = Array.isArray(camera.collections) ? camera.collections : null;
+    if (camera.agency === 'wsdot' || (cols && cols.includes('wsdot'))) counts.wsdot += 1;
+    if (h && (h.lastImageError || h.lastStreamError)) counts.issues += 1;
+    if (cols) {
+      for (const colId of cols) {
+        if (colId === 'incidents' || colId === 'pinned' || colId === 'unusual' || colId === 'live' || colId === 'wsdot' || colId === 'issues') continue;
+        if (colId in counts) counts[colId] += 1;
+      }
+    }
+  }
   const chips = COLLECTIONS.map(([id, label, description]) => {
-    const count = cameras.filter((camera) => matchesCollection(camera, id)).length;
+    const count = counts[id] || 0;
     const active = activeCollections.includes(id);
     if (!count && CONDITIONAL_COLLECTIONS.has(id) && !active) return '';
     const prefix = id === 'pinned' ? '★ ' : '';
@@ -592,9 +640,12 @@ function renderCollections() {
     }
     return chipHtml;
   }).join('');
-  collectionsEl.innerHTML = chips
+  const nextHtml = chips
     + (activeCollections.length ? '<button class="chip" type="button" data-clear-collections>Clear all</button>' : '')
     + `<button class="chip live-grid-toggle ${liveGridEnabled ? 'active' : ''}" type="button" data-live-grid aria-pressed="${liveGridEnabled}" title="Autoplay up to ${MAX_AUTO_LIVE} visible live cameras, muted"><i class="rec-dot" aria-hidden="true"></i>${liveGridEnabled ? 'Live Grid on' : 'Live Grid'}</button>`;
+  if (nextHtml === lastCollectionsHtml) return;
+  lastCollectionsHtml = nextHtml;
+  collectionsEl.innerHTML = nextHtml;
 }
 
 function issueCount() { return [...health.values()].filter((h) => h.lastImageError || h.lastStreamError).length; }
@@ -2148,8 +2199,41 @@ function renderPulse() {
   pulseEl.innerHTML = `<div class="pulse-bar" data-state="${escapeHtml(pulse.state)}"${activeList.some((i) => i.severity === 'high') ? ' data-incident-alert="high"' : ''}><div class="pulse-summary"><span class="pulse-kicker">Pulse</span><strong>${escapeHtml(pulse.state)}</strong><span class="pulse-score-inline">${pulse.pulseScore}/100</span><span class="pulse-stats">${escapeHtml(summaryBits)}</span>${incidentPills ? `<div class="phase2-incidents" aria-label="Active road incidents">${incidentPills}</div>` : ''}${events ? `<div class="phase2-events" aria-label="Correlated active areas">${events}</div>` : ''}</div><div class="pulse-controls"><button id="pulse-expand" type="button" class="chip ${pulseExpanded ? 'active' : ''}" aria-expanded="${pulseExpanded}" aria-controls="pulse-drawer" data-pulse-count="${totalDetails}">${pulseExpanded ? 'Hide feed' : `Details${totalDetails ? ` (${totalDetails})` : ''}`}</button><button id="pulse-refresh" type="button" class="chip">Refresh</button></div></div><div id="pulse-drawer" class="pulse-drawer" ${pulseExpanded ? '' : 'hidden'}>${incidentsDrawer}<div class="pulse-rail">${cards || '<div class="pulse-empty">History is still warming up.</div>'}</div><p class="pulse-method">Visual activity from camera baselines, paired with live WSDOT road alerts and Seattle Fire 911 traffic dispatches.</p></div>`;
 }
 
-async function loadPulse(force = false) {
-  if (!pulseEl || document.hidden) return;
+function commitActivityUi({ pulseChanged = false, incidentsChanged = false, pulseError = false } = {}) {
+  if (pulseError && !pulse) {
+    if (activeIncidentCount() > 0) renderPulse();
+    else if (pulseEl) {
+      pulseEl.innerHTML = '<div class="pulse-bar pulse-error"><div class="pulse-summary"><span class="pulse-kicker">Pulse</span><strong>Temporarily unavailable</strong></div><div class="pulse-controls"><button id="pulse-retry" type="button" class="chip">Retry</button></div></div>';
+    }
+  } else if (pulseChanged || incidentsChanged) {
+    renderPulse();
+  }
+
+  if (!pulseChanged && !incidentsChanged) {
+    if (pulseError && !settings.hidden) renderDiagnostics();
+    return;
+  }
+
+  if ((pulseChanged && activeCollections.includes('unusual')) || (incidentsChanged && activeCollections.includes('incidents'))) {
+    refilter();
+  } else {
+    renderCollections();
+    updateCounts();
+    updateObservationBadges();
+    if (view === 'map') renderMapMarkers();
+  }
+
+  if (incidentsChanged && modal.open && focusedId) {
+    const focusedCamera = cameraById(focusedId);
+    const host = $('#focus-incidents-host');
+    if (focusedCamera && host) host.innerHTML = renderFocusIncidentsHtml(focusedCamera);
+    if (focusedCamera) renderTimeMachineView(focusedCamera);
+  }
+  if (!settings.hidden) renderDiagnostics();
+}
+
+async function loadPulse(force = false, deferUi = false) {
+  if (!pulseEl || document.hidden) return { changed: false, error: false };
   const url = new URL('/api/pulse', location.origin);
   url.searchParams.set('window', '60');
   url.searchParams.set('limit', '24');
@@ -2163,25 +2247,17 @@ async function loadPulse(force = false) {
     if (activePulseEventId && !pulseEventById(activePulseEventId)) activePulseEventId = null;
     const observationIndex = Array.isArray(next.observationIndex) ? next.observationIndex : next.items;
     pulseByCamera = new Map(observationIndex.map((item) => [item.cameraId, item]));
-    renderPulse();
-    if (activeCollections.includes('unusual')) refilter();
-    else {
-      renderCollections();
-      updateCounts();
-      updateObservationBadges();
-      if (view === 'map') renderMapMarkers();
-    }
-    if (!settings.hidden) renderDiagnostics();
+    if (!deferUi) commitActivityUi({ pulseChanged: true });
+    return { changed: true, error: false };
   } catch {
-    if (!pulse) {
-      if (activeIncidentCount() > 0) renderPulse();
-      else pulseEl.innerHTML = '<div class="pulse-bar pulse-error"><div class="pulse-summary"><span class="pulse-kicker">Pulse</span><strong>Temporarily unavailable</strong></div><div class="pulse-controls"><button id="pulse-retry" type="button" class="chip">Retry</button></div></div>';
-    }
+    const error = !pulse;
+    if (!deferUi && error) commitActivityUi({ pulseError: true });
+    return { changed: false, error };
   }
 }
 
-async function loadIncidents(force = false) {
-  if (document.hidden) return;
+async function loadIncidents(force = false, deferUi = false) {
+  if (document.hidden) return { changed: false, error: false };
   const url = new URL('/api/incidents', location.origin);
   if (force) url.searchParams.set('_', Date.now());
   try {
@@ -2193,23 +2269,11 @@ async function loadIncidents(force = false) {
     incidentsMeta = next.sources || null;
     if (activeIncidentId && !incidentById(activeIncidentId)) activeIncidentId = null;
     computeIncidentJoins();
-    renderPulse();
-    if (activeCollections.includes('incidents')) refilter();
-    else {
-      renderCollections();
-      updateCounts();
-      updateObservationBadges();
-      if (view === 'map') renderMapMarkers();
-    }
-    if (modal.open && focusedId) {
-      const focusedCamera = cameraById(focusedId);
-      const host = $('#focus-incidents-host');
-      if (focusedCamera && host) host.innerHTML = renderFocusIncidentsHtml(focusedCamera);
-      if (focusedCamera) renderTimeMachineView(focusedCamera);
-    }
-    if (!settings.hidden) renderDiagnostics();
+    if (!deferUi) commitActivityUi({ incidentsChanged: true });
+    return { changed: true, error: false };
   } catch {
     // Keep last known incidents on transient network error
+    return { changed: false, error: true };
   }
 }
 
@@ -2566,9 +2630,18 @@ setWallDensity(wallDensity, !hasUrlDensity);
 const hydratedViewport = hydrateServerGrid();
 if (!hydratedViewport) refilter();
 setView(view);
-const hydrateActivity = () => {
-  loadPulse(false);
-  loadIncidents(false);
+const hydrateActivity = async () => {
+  const [pulseRes, incRes] = await Promise.allSettled([
+    loadPulse(false, true),
+    loadIncidents(false, true),
+  ]);
+  const p = pulseRes.status === 'fulfilled' ? pulseRes.value : { changed: false, error: false };
+  const inc = incRes.status === 'fulfilled' ? incRes.value : { changed: false, error: false };
+  commitActivityUi({
+    pulseChanged: Boolean(p?.changed),
+    incidentsChanged: Boolean(inc?.changed),
+    pulseError: Boolean(p?.error),
+  });
 };
 const hydrateCatalog = async () => {
   if (!catalogReady) await loadCameras(false);
