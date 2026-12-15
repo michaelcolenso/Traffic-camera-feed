@@ -38,6 +38,9 @@ jobs:
       - name: Browser module syntax check
         run: node --check prototype/vanilla/public/benchmark.js
 
+      - name: Unit tests
+        run: node --import tsx --test tests/p0-p1-regression.test.ts tests/p2-regression.test.ts tests/incidents-wsdot.test.ts
+
       - name: Validate production Wrangler configuration
         run: |
           npx wrangler types worker-configuration.d.ts --config wrangler.jsonc
@@ -83,14 +86,16 @@ jobs:
             api_status="$(curl --silent --show-error --max-time 10 -o /tmp/cams-cameras -w '%{http_code}' "https://cams.hoxel.dev/api/cameras?source=arcgis&smoke=${nonce}" || true)"
             history_status="$(curl --silent --show-error --max-time 10 -o /tmp/cams-history -w '%{http_code}' "https://cams.hoxel.dev/api/history/status?smoke=${nonce}" || true)"
             pulse_status="$(curl --silent --show-error --max-time 10 -o /tmp/cams-pulse -w '%{http_code}' "https://cams.hoxel.dev/api/pulse?limit=24&smoke=${nonce}" || true)"
-            echo "Production readiness ${attempt}/12: home=${home_status}, js=${js_status}, cameras=${api_status}, history=${history_status}, pulse=${pulse_status}"
-            if [ "$home_status" = "200" ] && [ "$js_status" = "200" ] && [ "$api_status" = "200" ] && [ "$history_status" = "200" ] && [ "$pulse_status" = "200" ] \
+            incidents_status="$(curl --silent --show-error --max-time 10 -o /tmp/cams-incidents -w '%{http_code}' "https://cams.hoxel.dev/api/incidents?smoke=${nonce}" || true)"
+            echo "Production readiness ${attempt}/12: home=${home_status}, js=${js_status}, cameras=${api_status}, history=${history_status}, pulse=${pulse_status}, incidents=${incidents_status}"
+            if [ "$home_status" = "200" ] && [ "$js_status" = "200" ] && [ "$api_status" = "200" ] && [ "$history_status" = "200" ] && [ "$pulse_status" = "200" ] && [ "$incidents_status" = "200" ] \
               && grep -q 'Seattle Traffic Watch' /tmp/cams-home \
               && grep -q 'id="bootstrap-data"' /tmp/cams-home \
               && grep -q 'data-collection="live"' /tmp/cams-home \
               && jq -e 'type == "array" and length > 0 and (.[0].collections | type == "array")' /tmp/cams-cameras >/dev/null \
               && jq -e 'has("frames") and has("cameras") and has("latest")' /tmp/cams-history >/dev/null \
-              && jq -e '(.items | type == "array") and (.events | type == "array") and has("camerasAnalyzed")' /tmp/cams-pulse >/dev/null; then
+              && jq -e '(.items | type == "array") and (.events | type == "array") and has("camerasAnalyzed")' /tmp/cams-pulse >/dev/null \
+              && jq -e '(.incidents | type == "array") and has("activeCount") and has("sources")' /tmp/cams-incidents >/dev/null; then
               home_ok=1
               break
             fi

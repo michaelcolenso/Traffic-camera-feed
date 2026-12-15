@@ -1,4 +1,5 @@
 import { captureHistory, handleHistoryRequest, purgeHistory, type HistoryBindings } from './history';
+import { handleIncidentsRequest } from './incidents';
 import { handlePulseRequest, type PulseBindings } from './pulse';
 
 // Traffic_Cameras_CDL was taken private by SDOT (HTTP 200 + ArcGIS 499 "Token
@@ -10,12 +11,17 @@ const DEFAULT_FEATURE_SERVICE = 'https://services.arcgis.com/ZOyb2t4B0UYuYNYH/Ar
 const FALLBACK_FEATURE_SERVICES = [
   'https://services.arcgis.com/ZOyb2t4B0UYuYNYH/ArcGIS/rest/services/Traffic_Cameras_CDL/FeatureServer/0',
 ];
+const WSDOT_CAMERA_SERVICE = 'https://data.wsdot.wa.gov/arcgis/rest/services/TravelInformation/TravelInfoCamerasWeather/FeatureServer/0';
+const SEATTLE_METRO_BBOX = '-122.46,47.46,-122.12,47.78';
 const SDOT_ENDPOINT = 'https://data.seattle.gov/resource/65fc-btcc.json';
 const VIDEO_SERVER = '61e0c5d388c2e.streamlock.net';
 const VIDEO_ORIGIN = `https://${VIDEO_SERVER}:443`;
 const VIDEO_FETCH_TIMEOUT_MS = 7000;
 const CAMERA_HOST = 'www.seattle.gov';
 const CAMERA_PREFIX = '/trafficcams/images/';
+const WSDOT_IMAGE_HOST = 'images.wsdot.wa.gov';
+const WSDOT_IMAGE_PREFIX = '/wsdot/';
+const WSDOT_ALLOWED_REGIONS = new Set(['nw', 'wsf', 'sw', 'sc', 'ol', 'nc', 'ea']);
 const CATALOG_FETCH_TIMEOUT_MS = 8000;
 const HEALTH_HINTS_TTL_MS = 5 * 60_000;
 const HEALTH_LOOKBACK_MS = 30 * 60_000;
@@ -29,11 +35,15 @@ const DOWNTOWN_BOUNDS = {
   east: -122.323,
 };
 
+export type CameraAgency = 'sdot' | 'wsdot';
+
 export type Camera = {
   id: string;
   label: string;
   imagePath: string;
   collections: string[];
+  agency?: CameraAgency;
+  direction?: string;
   status?: 'maintenance' | 'offline';
   stream?: string;
   videoUrl?: string;
@@ -67,17 +77,40 @@ function cameraId(raw: string): string {
   return encodeURIComponent(raw.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || raw);
 }
 
-export function isSafeCameraImagePath(path: string | null): path is string {
-  if (typeof path !== 'string' || !path.startsWith(CAMERA_PREFIX)) return false;
-  const rel = path.slice(CAMERA_PREFIX.length);
-  if (!rel || rel.length > 200 || /[\\?#%\x00-\x1f\x7f]/.test(rel)) return false;
-  if (rel.split('/').some((seg) => !seg || seg === '.' || seg === '..')) return false;
-  try {
-    const url = new URL(path, `https://${CAMERA_HOST}`);
-    return url.hostname === CAMERA_HOST && url.pathname.startsWith(CAMERA_PREFIX) && url.search === '';
-  } catch {
-    return false;
+export function resolveUpstreamCameraImageUrl(path: string | null): URL | null {
+  if (typeof path !== 'string') return null;
+
+  if (path.startsWith(CAMERA_PREFIX)) {
+    const rel = path.slice(CAMERA_PREFIX.length);
+    if (!rel || rel.length > 200 || /[\\?#%\x00-\x1f\x7f]/.test(rel)) return null;
+    if (rel.split('/').some((seg) => !seg || seg === '.' || seg === '..')) return null;
+    try {
+      const url = new URL(path, `https://${CAMERA_HOST}`);
+      return url.hostname === CAMERA_HOST && url.pathname.startsWith(CAMERA_PREFIX) && url.search === '' ? url : null;
+    } catch {
+      return null;
+    }
   }
+
+  if (path.startsWith(WSDOT_IMAGE_PREFIX)) {
+    const rel = path.slice(WSDOT_IMAGE_PREFIX.length);
+    if (!rel || rel.length > 200 || /[\\?#%\x00-\x1f\x7f]/.test(rel)) return null;
+    const segments = rel.split('/');
+    if (segments.length < 2 || segments.some((seg) => !seg || seg === '.' || seg === '..')) return null;
+    if (!WSDOT_ALLOWED_REGIONS.has(segments[0].toLowerCase())) return null;
+    try {
+      const url = new URL(`/${rel}`, `https://${WSDOT_IMAGE_HOST}`);
+      return url.hostname === WSDOT_IMAGE_HOST && url.pathname === `/${rel}` && url.search === '' ? url : null;
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+export function isSafeCameraImagePath(path: string | null): path is string {
+  return resolveUpstreamCameraImageUrl(path) !== null;
 }
 
 export function hasMalformedImagePath(imagePath: string): boolean {
@@ -91,6 +124,18 @@ function safeCameraPath(rawUrl: string): string | null {
   try {
     const url = new URL(rawUrl.replace(/^http:/, 'https:'));
     return url.hostname === CAMERA_HOST && isSafeCameraImagePath(url.pathname) ? url.pathname : null;
+  } catch {
+    return null;
+  }
+}
+
+export function safeWsdotPath(rawUrl: string): string | null {
+  if (!rawUrl) return null;
+  try {
+    const url = new URL(rawUrl.replace(/^http:/, 'https:'));
+    if (url.hostname.toLowerCase() !== WSDOT_IMAGE_HOST) return null;
+    const candidate = `${WSDOT_IMAGE_PREFIX}${url.pathname.replace(/^\/+/, '')}`;
+    return isSafeCameraImagePath(candidate) ? candidate : null;
   } catch {
     return null;
   }
@@ -117,7 +162,7 @@ export function safeHttpUrl(raw: unknown): string | undefined {
   }
 }
 
-export function classifyCamera(label: string, lat: number, lng: number): string[] {
+export function classifyCamera(label: string, lat: number, lng: number, agency?: CameraAgency): string[] {
   const value = label
     .toLowerCase()
     .replace(/[–—]/g, '-')
@@ -129,41 +174,96 @@ export function classifyCamera(label: string, lat: number, lng: number): string[
   const downtownStreet = /\b(?:1st|2nd|3rd|4th|5th|6th|7th|8th|9th)\s+(?:ave|avenue)\b|\b(?:pike|pine|union|university|seneca|spring|madison|marion|columbia|cherry|james|yesler)\s+(?:st|street)\b/;
   if (value.includes('downtown') || (isDowntownCoordinate(lat, lng) && downtownStreet.test(value))) collections.push('downtown');
 
-  if (/\bbridge\b|\bfremont\b|\bballard\b|\bmontlake\b|\buniversity bridge\b|\bspokane st(?:reet)?\b|\bwest seattle bridge\b/.test(value)) collections.push('bridges');
+  if (/\bbridge\b|\bfremont\b|\bballard\b|\bmontlake\b|\buniversity bridge\b|\bspokane st(?:reet)?\b|\bwest seattle bridge\b|\bship canal\b|\bfloating bridge\b|\b520 bridge\b/.test(value)) collections.push('bridges');
   if (/\b(?:i-?5|interstate\s*5)\b/.test(value)) collections.push('i5');
+  if (/\b(?:i-?90|interstate\s*90)\b/.test(value)) collections.push('i90');
+  if (/\b(?:sr[ -]?520|state route\s*520|520\s+bridge)\b/.test(value)) collections.push('sr520');
+  if (/\b(?:i-?405|interstate\s*405)\b/.test(value)) collections.push('i405');
   if (/\b(?:aurora(?: ave(?:nue)?)?|sr-?\s*99|state route\s*99|highway\s*99|hwy\s*99|99)\b/.test(value)) collections.push('aurora');
-  if (/\balaskan way\b|\belliott ave(?:nue)?\b|\bwestern ave(?:nue)?\b|\bwaterfront\b|\bferry\b|\bcolman\b/.test(value)) collections.push('waterfront');
+  if (/\balaskan way\b|\belliott ave(?:nue)?\b|\bwestern ave(?:nue)?\b|\bwaterfront\b|\bferry\b|\bcolman\b|\bwsf\b|\bfauntleroy\b|\bbainbridge\b|\bbremerton\b/.test(value)) collections.push('waterfront');
   if (/\bmercer(?:\s+st(?:reet)?)?\b|\bdenny way\b|\bfairview ave(?:nue)?\b|\bwestlake ave(?:nue)?\b|\bterry ave(?:nue)?\b|\bsouth lake union\b|\bslu\b/.test(value)) collections.push('mercer');
+  if (agency === 'wsdot') collections.push('wsdot');
 
   return collections;
 }
 
-function normalizeArcGIS(data: ArcResponse): Camera[] {
+function normalizeDirection(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const val = raw.trim().toUpperCase();
+  return val === 'N' || val === 'S' || val === 'E' || val === 'W' || val === 'B' ? val : undefined;
+}
+
+function normalizeArcGIS(data: ArcResponse, includeWsdotFromSdot = false): Camera[] {
   if (data.error?.message) throw new Error(data.error.message);
   const cameras: Camera[] = [];
   for (const feature of data.features ?? []) {
     const attrs = feature.attributes ?? {};
     const status = String(attrs.SERVSTAT ?? '').toUpperCase();
     if (status === 'INACT' || status === 'INACTIVE') continue;
-    const imagePath = safeCameraPath(String(attrs.URL ?? ''));
+    const rawUrl = String(attrs.URL ?? '');
+    const sdotPath = safeCameraPath(rawUrl);
+    const wsdotPath = includeWsdotFromSdot && !sdotPath ? safeWsdotPath(rawUrl) : null;
+    const imagePath = sdotPath ?? wsdotPath;
     if (!imagePath) continue;
-    const label = String(attrs.LOCATION || attrs.NAME || 'Seattle traffic camera');
+    const agency: CameraAgency = wsdotPath ? 'wsdot' : 'sdot';
+    const label = String(attrs.LOCATION || attrs.NAME || 'Seattle traffic camera').trim();
     const stream = attrs.STREAM_NAME ? String(attrs.STREAM_NAME).trim() : undefined;
     const lat = Number(feature.geometry?.y);
     const lng = Number(feature.geometry?.x);
     cameras.push({
-      id: cameraId(String(attrs.NAME || imagePath)),
+      id: agency === 'wsdot'
+        ? `wsdot-${cameraId(String(attrs.NAME || imagePath.split('/').pop() || imagePath))}`
+        : cameraId(String(attrs.NAME || imagePath)),
       label,
       imagePath,
-      collections: classifyCamera(label, lat, lng),
+      collections: classifyCamera(label, lat, lng, agency),
+      agency,
       stream,
       videoUrl: stream ? `/api/video?url=${encodeURIComponent(`/live/${stream}.stream/playlist.m3u8`)}` : undefined,
       directVideoUrl: stream ? `${VIDEO_ORIGIN}/live/${encodeURIComponent(stream)}.stream/playlist.m3u8` : undefined,
-      webUrl: 'https://web.seattle.gov/Travelers/',
+      webUrl: agency === 'wsdot' ? 'https://wsdot.com/travel/real-time/map/' : 'https://web.seattle.gov/Travelers/',
       ...(Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : {}),
     });
   }
   return cameras;
+}
+
+export function normalizeWsdot(data: ArcResponse): Camera[] {
+  if (data.error?.message) throw new Error(data.error.message);
+  const cameras: Camera[] = [];
+  for (const feature of data.features ?? []) {
+    const attrs = feature.attributes ?? {};
+    const imagePath = safeWsdotPath(String(attrs.ImageURL ?? ''));
+    if (!imagePath) continue;
+    const label = String(attrs.CameraTitle || 'WSDOT highway camera').trim();
+    const direction = normalizeDirection(attrs.CompassDirection);
+    const lat = Number(feature.geometry?.y);
+    const lng = Number(feature.geometry?.x);
+    const fileStem = imagePath.split('/').pop() || String(attrs.OBJECTID ?? label);
+    cameras.push({
+      id: `wsdot-${cameraId(fileStem)}`,
+      label,
+      imagePath,
+      collections: classifyCamera(label, lat, lng, 'wsdot'),
+      agency: 'wsdot',
+      ...(direction ? { direction } : {}),
+      webUrl: 'https://wsdot.com/travel/real-time/map/',
+      ...(Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : {}),
+    });
+  }
+  return cameras;
+}
+
+export function mergeCameras(sdotCameras: Camera[], wsdotCameras: Camera[]): Camera[] {
+  const seenPaths = new Set<string>();
+  const merged: Camera[] = [];
+  for (const camera of [...sdotCameras, ...wsdotCameras]) {
+    const key = camera.imagePath.toLowerCase();
+    if (seenPaths.has(key)) continue;
+    seenPaths.add(key);
+    merged.push(camera);
+  }
+  return merged;
 }
 
 export function normalizeSdot(rows: SdotCamera[]): Camera[] {
@@ -180,7 +280,8 @@ export function normalizeSdot(rows: SdotCamera[]): Camera[] {
       id: cameraId(String(webUrl || videoUrl || row.imageurl?.url || label)),
       label,
       imagePath,
-      collections: classifyCamera(label, lat, lng),
+      collections: classifyCamera(label, lat, lng, 'sdot'),
+      agency: 'sdot',
       videoUrl,
       directVideoUrl: videoUrl,
       webUrl,
@@ -203,7 +304,7 @@ function validatedFeatureService(raw: string | null): string {
   return url.toString().replace(/\/$/, '');
 }
 
-async function getArcGISCameras(featureService = DEFAULT_FEATURE_SERVICE): Promise<Camera[]> {
+async function getArcGISCameras(featureService = DEFAULT_FEATURE_SERVICE, includeWsdotFromSdot = false): Promise<Camera[]> {
   const query = new URL(`${featureService}/query`);
   query.searchParams.set('where', '1=1');
   query.searchParams.set('outFields', 'NAME,LOCATION,URL,STREAM_NAME,SERVSTAT');
@@ -216,7 +317,27 @@ async function getArcGISCameras(featureService = DEFAULT_FEATURE_SERVICE): Promi
     signal: AbortSignal.timeout(CATALOG_FETCH_TIMEOUT_MS),
   });
   if (!response.ok) throw new Error(`ArcGIS ${response.status}`);
-  return normalizeArcGIS(await response.json() as ArcResponse);
+  return normalizeArcGIS(await response.json() as ArcResponse, includeWsdotFromSdot);
+}
+
+async function getWsdotCameras(): Promise<Camera[]> {
+  const query = new URL(`${WSDOT_CAMERA_SERVICE}/query`);
+  query.searchParams.set('where', '1=1');
+  query.searchParams.set('geometry', SEATTLE_METRO_BBOX);
+  query.searchParams.set('geometryType', 'esriGeometryEnvelope');
+  query.searchParams.set('inSR', '4326');
+  query.searchParams.set('spatialRel', 'esriSpatialRelIntersects');
+  query.searchParams.set('outFields', 'OBJECTID,CameraTitle,ImageURL,CompassDirection');
+  query.searchParams.set('outSR', '4326');
+  query.searchParams.set('returnGeometry', 'true');
+  query.searchParams.set('f', 'json');
+  const response = await fetch(query, {
+    cf: { cacheEverything: true, cacheTtl: 300 },
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(CATALOG_FETCH_TIMEOUT_MS),
+  });
+  if (!response.ok) throw new Error(`WSDOT ${response.status}`);
+  return normalizeWsdot(await response.json() as ArcResponse);
 }
 
 async function getSdotCameras(): Promise<Camera[]> {
@@ -252,6 +373,43 @@ async function getCamerasWithFallback(): Promise<Camera[]> {
     console.error(JSON.stringify({ event: 'sdot_source_error', message: error instanceof Error ? error.message : String(error) }));
   }
   throw lastError instanceof Error ? lastError : new Error('All camera sources failed');
+}
+
+async function getAllCamerasWithFallback(): Promise<Camera[]> {
+  const [sdotRes, wsdotRes] = await Promise.allSettled([getCamerasWithFallback(), getWsdotCameras()]);
+  let sdot: Camera[] = sdotRes.status === 'fulfilled' ? sdotRes.value : [];
+  let wsdot: Camera[] = wsdotRes.status === 'fulfilled' ? wsdotRes.value : [];
+
+  if (wsdotRes.status === 'rejected') {
+    console.error(JSON.stringify({
+      event: 'wsdot_camera_source_error',
+      message: wsdotRes.reason instanceof Error ? wsdotRes.reason.message : String(wsdotRes.reason),
+    }));
+    try {
+      const fallbackCombined = await getArcGISCameras(DEFAULT_FEATURE_SERVICE, true);
+      if (fallbackCombined.length > 0) {
+        if (!sdot.length) sdot = fallbackCombined.filter((c) => c.agency !== 'wsdot');
+        wsdot = fallbackCombined.filter((c) => c.agency === 'wsdot');
+      }
+    } catch {
+      // Ignore fallback error when primary SDOT already succeeded
+    }
+  }
+
+  if (sdotRes.status === 'rejected') {
+    console.error(JSON.stringify({
+      event: 'sdot_all_sources_error',
+      message: sdotRes.reason instanceof Error ? sdotRes.reason.message : String(sdotRes.reason),
+    }));
+  }
+
+  const merged = mergeCameras(sdot, wsdot);
+  if (merged.length > 0) return merged;
+
+  if (sdotRes.status === 'rejected') {
+    throw sdotRes.reason instanceof Error ? sdotRes.reason : new Error('All camera sources failed');
+  }
+  throw new Error('All camera sources returned 0 cameras');
 }
 
 export type CameraHealthHints = {
@@ -312,16 +470,24 @@ async function getCameraHealthHints(env: PulseBindings): Promise<CameraHealthHin
 export function prioritizeHealthyCameras(cameras: Camera[], hints?: CameraHealthHints): Camera[] {
   const seenIds = hints?.seenIds;
   const maintenanceIds = hints?.maintenanceIds;
-  const hasSeenCoverage = Boolean(seenIds && seenIds.size > 0);
+  const seenAgencies = new Set<CameraAgency>();
+  if (seenIds && seenIds.size > 0) {
+    for (const cam of cameras) {
+      if (seenIds.has(cam.id)) {
+        seenAgencies.add(cam.agency || (cam.imagePath.startsWith(WSDOT_IMAGE_PREFIX) ? 'wsdot' : 'sdot'));
+      }
+    }
+  }
   const healthy: Camera[] = [];
   const maintenance: Camera[] = [];
   const offline: Camera[] = [];
   for (const camera of cameras) {
+    const agency: CameraAgency = camera.agency || (camera.imagePath.startsWith(WSDOT_IMAGE_PREFIX) ? 'wsdot' : 'sdot');
     if (hasMalformedImagePath(camera.imagePath)) {
       offline.push({ ...camera, status: 'offline' });
     } else if (maintenanceIds?.has(camera.id)) {
       maintenance.push({ ...camera, status: 'maintenance' });
-    } else if (hasSeenCoverage && !seenIds!.has(camera.id)) {
+    } else if (seenAgencies.has(agency) && !seenIds!.has(camera.id)) {
       offline.push({ ...camera, status: 'offline' });
     } else {
       healthy.push(camera);
@@ -337,21 +503,31 @@ function card(camera: Camera, index: number): string {
     : '';
   const statusDot = camera.videoUrl ? '<i class="card-dot is-stream" aria-hidden="true"></i>' : '<i class="card-dot" aria-hidden="true"></i>';
   const pinControl = `<button class="card-pin" type="button" data-pin-camera="${esc(camera.id)}" aria-pressed="false" aria-label="Pin ${esc(camera.label)}" title="Pin camera">☆</button>`;
-  return `<article class="camera-card" data-camera-id="${esc(camera.id)}"><div class="image-shell"><img src="${img}" alt="" width="480" height="270" ${index === 0 ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async">${liveControl}<span class="live-badge" hidden>LIVE</span></div><div class="card-copy"><h2><button class="camera-image-open" type="button" data-camera="${esc(camera.id)}">${esc(camera.label)}</button></h2><span class="card-meta">${statusDot}<span class="card-meta-text">${camera.videoUrl ? 'Stream' : 'Still'}</span></span>${pinControl}</div></article>`;
+  const metaText = camera.videoUrl
+    ? 'Stream'
+    : camera.agency === 'wsdot'
+      ? `WSDOT${camera.direction && camera.direction !== 'B' ? ` · ${camera.direction}` : ''}`
+      : 'SDOT';
+  return `<article class="camera-card" data-camera-id="${esc(camera.id)}"><div class="image-shell"><img src="${img}" alt="" width="480" height="270" ${index === 0 ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async">${liveControl}<span class="live-badge" hidden>LIVE</span></div><div class="card-copy"><h2><button class="camera-image-open" type="button" data-camera="${esc(camera.id)}">${esc(camera.label)}</button></h2><span class="card-meta">${statusDot}<span class="card-meta-text">${esc(metaText)}</span></span>${pinControl}</div></article>`;
 }
 
 const INITIAL_COLLECTIONS: Array<[string, string]> = [
   ['live', 'Live streams'],
-  ['downtown', 'Downtown'],
-  ['bridges', 'Bridges'],
+  ['wsdot', 'WSDOT Freeways'],
   ['i5', 'I-5'],
+  ['i90', 'I-90'],
+  ['sr520', 'SR-520'],
+  ['i405', 'I-405'],
   ['aurora', 'Aurora / 99'],
+  ['bridges', 'Bridges'],
+  ['downtown', 'Downtown'],
   ['waterfront', 'Waterfront'],
   ['mercer', 'Mercer / SLU'],
 ];
 
 function initialCollectionCount(cameras: Camera[], id: string): number {
   if (id === 'live') return cameras.filter((camera) => Boolean(camera.videoUrl)).length;
+  if (id === 'wsdot') return cameras.filter((camera) => camera.agency === 'wsdot' || camera.collections.includes('wsdot')).length;
   return cameras.filter((camera) => camera.collections.includes(id)).length;
 }
 
@@ -381,7 +557,7 @@ function page(cameras: Camera[]): Response {
     <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
     <meta name="theme-color" content="#0a0a0c">
     <title>Seattle Traffic Watch</title>
-    <meta name="description" content="Fast, filterable Seattle traffic camera snapshots and live feeds.">
+    <meta name="description" content="Fast, filterable Seattle traffic camera snapshots, WSDOT freeway cameras, and live road incidents.">
     <link rel="icon" href="/favicon.svg" type="image/svg+xml">
     <link rel="icon" href="/favicon.ico" sizes="16x16">
     ${lcpPreload}
@@ -390,8 +566,8 @@ function page(cameras: Camera[]): Response {
   </head><body>
     <header class="topbar">
       <div class="brand">
-        <div class="brand-line"><h1>Seattle Traffic Watch</h1><span class="brand-tag">SDOT</span><time id="wall-clock" class="wall-clock" hidden></time></div>
-        <p id="status-line" class="sub">${cameras.length} cameras · ${liveCount} streams · ArcGIS source</p>
+        <div class="brand-line"><h1>Seattle Traffic Watch</h1><span class="brand-tag">SDOT + WSDOT</span><time id="wall-clock" class="wall-clock" hidden></time></div>
+        <p id="status-line" class="sub">${cameras.length} cameras · ${liveCount} streams · SDOT + WSDOT</p>
       </div>
       <div class="header-actions">
         <label class="search-wrap"><span class="sr-only">Search cameras</span><input id="search" type="search" placeholder="Filter intersection, corridor, or coordinate (/)" autocomplete="off"><button id="search-clear" type="button" class="search-clear" aria-label="Clear search" hidden>×</button></label>
@@ -412,7 +588,7 @@ function page(cameras: Camera[]): Response {
     <section id="settings" class="settings" aria-label="Data source and diagnostics" hidden>
       <div class="settings-source-row">
         <div class="settings-copy"><strong>Data source</strong><p>Switch camera catalogs or point at an ArcGIS FeatureServer endpoint.</p></div>
-        <div class="settings-sources" role="group" aria-label="Catalog provider"><button id="source-arcgis" type="button" class="chip active" aria-pressed="true">ArcGIS</button><button id="source-sdot" type="button" class="chip" aria-pressed="false">SDOT Socrata</button></div>
+        <div class="settings-sources" role="group" aria-label="Catalog provider"><button id="source-arcgis" type="button" class="chip active" aria-pressed="true">All (SDOT + WSDOT)</button><button id="source-wsdot" type="button" class="chip" aria-pressed="false">WSDOT Freeways</button><button id="source-sdot" type="button" class="chip" aria-pressed="false">SDOT Socrata</button></div>
         <input id="arcgis-url" type="url" value="${esc(DEFAULT_FEATURE_SERVICE)}" aria-label="ArcGIS FeatureServer URL">
         <div class="settings-actions"><button id="apply-source" type="button" class="chip accent">Apply source</button><button id="restore-source" type="button" class="chip">Restore default</button></div>
         <p id="source-error" class="error" role="alert"></p>
@@ -448,8 +624,8 @@ function clampedNumber(raw: string | null, fallback: number, min: number, max: n
 async function image(request: Request, url: URL): Promise<Response> {
   if (request.method !== 'GET' && request.method !== 'HEAD') return new Response('Method not allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
   const path = url.searchParams.get('path');
-  if (!isSafeCameraImagePath(path)) return new Response('Bad image path', { status: 400 });
-  const upstream = new URL(path, `https://${CAMERA_HOST}`);
+  const upstream = resolveUpstreamCameraImageUrl(path);
+  if (!upstream) return new Response('Bad image path', { status: 400 });
   const accept = request.headers.get('Accept') || '';
   const format = accept.includes('image/avif') ? 'avif' : accept.includes('image/webp') ? 'webp' : undefined;
   const width = Math.round(clampedNumber(url.searchParams.get('w'), 480, 240, 960));
@@ -540,9 +716,11 @@ export default {
     if (historyResponse) return historyResponse;
     const pulseResponse = await handlePulseRequest(request, url, env);
     if (pulseResponse) return pulseResponse;
+    const incidentsResponse = await handleIncidentsRequest(request, url);
+    if (incidentsResponse) return incidentsResponse;
     if (url.pathname === '/') {
       try {
-        const [rawCameras, hints] = await Promise.all([getCamerasWithFallback(), getCameraHealthHints(env)]);
+        const [rawCameras, hints] = await Promise.all([getAllCamerasWithFallback(), getCameraHealthHints(env)]);
         return page(prioritizeHealthyCameras(rawCameras, hints));
       } catch (error) {
         console.error(JSON.stringify({ event: 'home_data_error', message: error instanceof Error ? error.message : String(error) }));
@@ -551,15 +729,18 @@ export default {
     }
     if (url.pathname === '/api/cameras') {
       try {
-        const source = url.searchParams.get('source') === 'sdot' ? 'sdot' : 'arcgis';
+        const rawSource = url.searchParams.get('source');
+        const source = rawSource === 'sdot' ? 'sdot' : rawSource === 'wsdot' ? 'wsdot' : 'arcgis';
         const explicitService = url.searchParams.get('arcgis');
-        // An explicitly requested source stays strict; the default catalog is resilient.
+        // An explicitly requested source stays strict; the default catalog merges SDOT + WSDOT with fallback.
         const [rawCameras, hints] = await Promise.all([
           source === 'sdot'
             ? getSdotCameras()
-            : explicitService
-              ? getArcGISCameras(validatedFeatureService(explicitService))
-              : getCamerasWithFallback(),
+            : source === 'wsdot'
+              ? getWsdotCameras()
+              : explicitService
+                ? getArcGISCameras(validatedFeatureService(explicitService))
+                : getAllCamerasWithFallback(),
           getCameraHealthHints(env),
         ]);
         const cameras = prioritizeHealthyCameras(rawCameras, hints);
@@ -582,7 +763,7 @@ export default {
   async scheduled(controller: { scheduledTime: number }, env: Env & HistoryBindings, ctx: { waitUntil(promise: Promise<void>): void }): Promise<void> {
     ctx.waitUntil((async () => {
       try {
-        const cameras = await getCamerasWithFallback();
+        const cameras = await getAllCamerasWithFallback();
         await captureHistory(env, cameras, controller.scheduledTime);
         await purgeHistory(env, controller.scheduledTime);
       } catch (error) {

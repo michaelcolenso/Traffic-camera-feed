@@ -1,9 +1,8 @@
-import app, { isSafeCameraImagePath } from './worker';
+import app, { resolveUpstreamCameraImageUrl } from './worker';
 import { purgeHistory, type HistoryBindings } from './history';
 import { type PulseBindings } from './pulse';
 import { captureRawHistory, type RawHistoryBindings, type RawHistoryCamera } from './raw-history';
 
-const CAMERA_HOST = 'www.seattle.gov';
 const IMAGE_FETCH_TIMEOUT_MS = 8000;
 
 export async function rawImage(request: Request, url: URL): Promise<Response> {
@@ -12,11 +11,10 @@ export async function rawImage(request: Request, url: URL): Promise<Response> {
   }
 
   const path = url.searchParams.get('path');
-  if (!isSafeCameraImagePath(path)) {
+  const upstream = resolveUpstreamCameraImageUrl(path);
+  if (!upstream) {
     return new Response('Bad image path', { status: 400 });
   }
-
-  const upstream = new URL(path, `https://${CAMERA_HOST}`);
   let response: Response;
   try {
     response = await fetch(upstream, {

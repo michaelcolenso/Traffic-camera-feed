@@ -567,6 +567,17 @@ h1 {
   color: var(--error);
 }
 
+.collections .chip[data-collection="incidents"] {
+  border-color: rgba(229, 72, 77, 0.45);
+  color: var(--ink);
+}
+
+.collections .chip[data-collection="incidents"].active {
+  border-color: var(--live);
+  background: var(--live-bg);
+  color: var(--ink);
+}
+
 .collections .chip.share-pinned,
 .collections .chip.save-shared-pins {
   border-color: var(--rule-strong);
@@ -685,6 +696,14 @@ main {
 
 .camera-card.is-live {
   border-color: var(--live);
+}
+
+.camera-card.has-incident[data-incident-severity="high"] {
+  border-color: var(--live);
+}
+
+.camera-card.has-incident[data-incident-severity="moderate"] {
+  border-color: rgba(232, 156, 49, 0.72);
 }
 
 .image-shell {
@@ -847,6 +866,36 @@ main {
 
 .play-icon { font-size: 0.6875rem; }
 
+.incident-badge {
+  position: absolute;
+  z-index: 3;
+  left: 0.4rem;
+  top: 0.4rem;
+  display: inline-flex;
+  align-items: center;
+  max-width: calc(100% - 4rem);
+  padding: 0.16rem 0.42rem;
+  border: 1px solid var(--warn);
+  border-radius: var(--r-1);
+  background: rgba(10, 10, 12, 0.9);
+  color: var(--warn);
+  font-family: var(--mono);
+  font-size: 0.6875rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+.incident-badge[data-severity="high"] {
+  border-color: var(--live);
+  background: rgba(229, 72, 77, 0.92);
+  color: #fff;
+}
+
 .live-badge {
   position: absolute;
   z-index: 3;
@@ -1000,6 +1049,12 @@ main {
 .legend-dot.is-live { border-color: var(--ink); background: var(--ink); }
 .legend-dot.is-changed { border-color: var(--warn); background: var(--warn); }
 .legend-dot.is-issue { border-color: var(--error); background: var(--error); }
+.legend-dot.is-incident {
+  border-radius: 2px;
+  border-color: var(--live);
+  background: var(--live);
+  transform: rotate(45deg) scale(0.88);
+}
 
 /* Map cluster badges (GPU-clustered GeoJSON source -> crisp DOM count buttons) */
 .map-cluster {
@@ -1189,6 +1244,61 @@ main {
   background: var(--error);
 }
 
+/* Road incident diamond marker */
+.incident-marker {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  z-index: 3;
+}
+
+.incident-diamond {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: 2px solid #fff;
+  border-radius: 3px;
+  background: var(--warn);
+  color: var(--ground);
+  font-family: var(--mono);
+  font-size: 0.6875rem;
+  font-weight: 800;
+  line-height: 1;
+  transform: rotate(45deg);
+}
+
+.incident-marker[data-severity="high"] .incident-diamond {
+  background: var(--live);
+  color: #fff;
+}
+
+.incident-marker.is-selected {
+  z-index: 5;
+}
+
+.incident-marker.is-selected .incident-diamond {
+  width: 22px;
+  height: 22px;
+  box-shadow: 0 0 0 4px rgba(229, 72, 77, 0.35);
+}
+
+.incident-diamond::before {
+  content: none;
+}
+
+.incident-marker:hover .incident-diamond {
+  border-color: var(--focus);
+}
+
 /* Focus Modal (Plate presentation: uncropped contain framing, clean metadata) */
 dialog {
   width: min(64rem, calc(100vw - 1.5rem));
@@ -1268,6 +1378,71 @@ dialog::backdrop {
   font-family: var(--mono);
   font-size: 0.75rem;
   color: var(--warn);
+}
+
+.focus-incidents {
+  display: grid;
+  gap: 0.5rem;
+  padding: 0.75rem 1.25rem;
+  border-bottom: 1px solid var(--rule);
+  background: var(--surface);
+}
+
+.focus-incident-item {
+  border-left: 3px solid var(--warn);
+  padding-left: 0.75rem;
+}
+
+.focus-incident-item[data-severity="high"] {
+  border-left-color: var(--live);
+}
+
+.focus-incident-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.35rem 0.75rem;
+  align-items: baseline;
+}
+
+.focus-incident-head strong {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--warn);
+}
+
+.focus-incident-item[data-severity="high"] .focus-incident-head strong {
+  color: var(--error);
+}
+
+.focus-incident-head span {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  color: var(--ink-muted);
+}
+
+.focus-incident-item p {
+  margin: 0.25rem 0 0;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+
+.focus-incident-actions {
+  margin-top: 0.45rem;
+}
+
+.accent-incident {
+  border-color: var(--live);
+  background: var(--live-bg);
+  color: var(--ink);
+}
+
+.accent-incident:hover {
+  border-color: var(--error);
+  background: rgba(229, 72, 77, 0.26);
 }
 
 .focus-media {
@@ -1502,6 +1677,7 @@ dialog::backdrop {
   .map-preview-close { width: 2.5rem; height: 2.5rem; }
   .map-preview-actions .chip { min-height: 40px; }
   .camera-marker { width: 40px; height: 40px; }
+  .incident-marker { width: 40px; height: 40px; }
   .time-machine-head, .time-machine-empty { align-items: flex-start; flex-direction: column; gap: 0.25rem; }
   .time-machine-presets { margin-left: 0; }
   .focus-actions .chip { flex: 1; min-height: 44px; }
@@ -1724,6 +1900,13 @@ body.is-wall .live-badge {
   padding: 0.12rem 0.35rem;
 }
 
+body.is-wall .incident-badge {
+  left: 0.25rem;
+  top: 0.25rem;
+  padding: 0.1rem 0.3rem;
+  font-size: 0.625rem;
+}
+
 @media (hover: none) {
   body.is-wall .grid-play { opacity: 0.9; }
 }
@@ -1814,6 +1997,10 @@ body.is-theater .mobile-dock {
   body.is-wall .grid-play {
     min-height: 28px;
     padding: 0.2rem 0.4rem;
+  }
+
+  body.is-wall .incident-badge {
+    display: none;
   }
   .theater-hud {
     left: 0.5rem;

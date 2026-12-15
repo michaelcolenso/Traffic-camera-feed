@@ -1,3 +1,5 @@
+import { resolveUpstreamCameraImageUrl } from './worker';
+
 export type HistoryCamera = {
   id: string;
   label: string;
@@ -210,8 +212,8 @@ async function digestHex(bytes: ArrayBuffer): Promise<string> {
 }
 
 async function fetchFrame(camera: HistoryCamera): Promise<{ bytes: ArrayBuffer; contentType: string }> {
-  if (!camera.imagePath.startsWith(CAMERA_PREFIX) || camera.imagePath.includes('..')) throw new Error('invalid camera path');
-  const upstream = new URL(camera.imagePath, `https://${CAMERA_HOST}`);
+  const upstream = resolveUpstreamCameraImageUrl(camera.imagePath);
+  if (!upstream) throw new Error('invalid camera path');
   const response = await fetch(upstream, {
     headers: { Accept: 'image/webp,image/*,*/*;q=0.8' },
     cf: {

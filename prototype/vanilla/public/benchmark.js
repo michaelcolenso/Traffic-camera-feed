@@ -47,8 +47,16 @@ let pulse = null;
 let pulseByCamera = new Map();
 let activePulseEventId = null;
 let pulseExpanded = false;
+let incidents = [];
+let incidentsMeta = null;
+let incidentsByCamera = new Map();
+let camerasByIncident = new Map();
+let activeIncidentId = null;
+let showScheduledIncidents = false;
 let focusOpener = null;
 const PULSE_REFRESH_MS = 60000;
+const INCIDENTS_REFRESH_MS = 60000;
+const SEVERITY_RANK = { high: 3, moderate: 2, low: 1 };
 
 function loadWallDensity() {
   try {
@@ -160,19 +168,24 @@ const sourceError = $('#source-error');
 const pulseEl = $('#pulse');
 
 const COLLECTIONS = [
+  ['incidents', 'Near incidents', 'Cameras near active WSDOT road alerts or Seattle 911 traffic dispatches.'],
   ['pinned', 'Pinned', 'Your saved commute cameras (stored in this browser).'],
   ['unusual', 'Visual changes', 'Current server-observed visual changes relative to recent historical baselines.'],
   ['live', 'Live streams', 'Cameras with a playable video stream.'],
-  ['downtown', 'Downtown', 'Cameras canonically classified in the downtown core.'],
-  ['bridges', 'Bridges', 'Bridge approaches and named bridge cameras.'],
-  ['i5', 'I-5', 'Interstate 5 corridor cameras when present in the selected source.'],
+  ['wsdot', 'WSDOT Freeways', 'Washington State DOT freeway and ferry holding cameras (I-5, I-90, SR-520, I-405, SR-99).'],
+  ['i5', 'I-5', 'Interstate 5 corridor cameras.'],
+  ['i90', 'I-90', 'Interstate 90 corridor and floating bridge cameras.'],
+  ['sr520', 'SR-520', 'State Route 520 and Evergreen Point bridge cameras.'],
+  ['i405', 'I-405', 'Interstate 405 Eastside corridor cameras.'],
   ['aurora', 'Aurora / 99', 'Aurora Avenue and SR-99 cameras.'],
+  ['bridges', 'Bridges', 'Bridge approaches and named bridge cameras.'],
+  ['downtown', 'Downtown', 'Cameras canonically classified in the downtown core.'],
   ['waterfront', 'Waterfront', 'Alaskan Way, Elliott Ave, Western Ave, and ferry terminal cameras.'],
   ['mercer', 'Mercer / SLU', 'Mercer St, Denny Way, Fairview, Westlake, and South Lake Union cameras.'],
   ['issues', 'Signal issues', 'Cameras with recent image or stream failures.'],
 ];
 const COLLECTION_LABELS = Object.fromEntries(COLLECTIONS.map(([id, label]) => [id, label]));
-const CONDITIONAL_COLLECTIONS = new Set(['pinned', 'downtown', 'bridges', 'i5', 'aurora', 'waterfront', 'mercer', 'issues']);
+const CONDITIONAL_COLLECTIONS = new Set(['incidents', 'pinned', 'wsdot', 'i90', 'sr520', 'i405', 'downtown', 'bridges', 'i5', 'aurora', 'waterfront', 'mercer', 'issues']);
 
 function prefersReducedMotion() {
   return matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -213,6 +226,66 @@ function getHealth(camera) { return health.get(camera.id) || {}; }
 function pulseObservation(camera) { return pulseByCamera.get(camera.id) || null; }
 function isUnusual(camera) { return Boolean(pulseObservation(camera)); }
 function baselineLearnedCount() { return Number(pulse?.camerasAnalyzed || 0); }
+
+function haversineKm(lat1, lng1, lat2, lng2) {
+  const toRad = (value) => (value * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const rLat1 = toRad(lat1);
+  const rLat2 = toRad(lat2);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rLat1) * Math.cos(rLat2) * Math.sin(dLng / 2) ** 2;
+  return 6371 * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+}
+function incidentDistanceKm(incident, lat, lng) {
+  let best = haversineKm(incident.lat, incident.lng, lat, lng);
+  if (Array.isArray(incident.line)) {
+    for (const pt of incident.line) {
+      if (!Array.isArray(pt) || pt.length < 2) continue;
+      const d = haversineKm(pt[1], pt[0], lat, lng);
+      if (d < best) best = d;
+    }
+  }
+  return best;
+}
+function formatMiles(distanceKm) {
+  const mi = distanceKm * 0.621371;
+  return mi < 0.1 ? '<0.1 mi' : `${mi.toFixed(1)} mi`;
+}
+function shortIncidentKind(kind) {
+  if (kind === 'closure') return 'Closure';
+  if (kind === 'collision') return 'Collision';
+  if (kind === 'roadwork') return 'Roadwork';
+  if (kind === 'scheduled') return 'Planned';
+  return 'Incident';
+}
+function computeIncidentJoins() {
+  incidentsByCamera = new Map();
+  camerasByIncident = new Map();
+  const geocoded = cameras.filter((camera) => Number.isFinite(camera.lat) && Number.isFinite(camera.lng));
+  for (const incident of incidents) {
+    if (!incident.activeNow) continue;
+    const radiusKm = incident.source === 'wsdot' ? 1.5 : 1.2;
+    const nearby = [];
+    for (const camera of geocoded) {
+      const distanceKm = incidentDistanceKm(incident, camera.lat, camera.lng);
+      if (distanceKm <= radiusKm) nearby.push({ camera, distanceKm });
+    }
+    nearby.sort((a, b) => a.distanceKm - b.distanceKm);
+    const nearestFour = nearby.slice(0, 4);
+    camerasByIncident.set(incident.id, nearestFour);
+    for (const entry of nearestFour) {
+      const list = incidentsByCamera.get(entry.camera.id) || [];
+      list.push({ incident, distanceKm: entry.distanceKm });
+      incidentsByCamera.set(entry.camera.id, list);
+    }
+  }
+  for (const list of incidentsByCamera.values()) {
+    list.sort((a, b) => (
+      (SEVERITY_RANK[b.incident.severity] || 0) - (SEVERITY_RANK[a.incident.severity] || 0)
+      || a.distanceKm - b.distanceKm
+    ));
+  }
+}
 
 function syncPinButtons(id) {
   const pinned = pinnedIds.has(id);
@@ -263,16 +336,19 @@ function noteHealth(camera, kind) {
 
 function matchesCollection(camera, id) {
   const h = getHealth(camera);
+  if (id === 'incidents') return (incidentsByCamera.get(camera.id)?.length || 0) > 0;
   if (id === 'pinned') return pinnedIds.has(camera.id);
   if (id === 'unusual') return isUnusual(camera);
   if (id === 'live') return Boolean(camera.videoUrl);
+  if (id === 'wsdot') return camera.agency === 'wsdot' || (Array.isArray(camera.collections) && camera.collections.includes('wsdot'));
   if (id === 'issues') return Boolean(h.lastImageError || h.lastStreamError);
   return Array.isArray(camera.collections) && camera.collections.includes(id);
 }
 function matchesQuery(camera, query) {
   const normalized = query.trim().toLowerCase();
   if (!normalized) return true;
-  const searchable = [camera.label, camera.imagePath, camera.videoUrl, camera.webUrl, camera.lat, camera.lng, ...(camera.collections || [])].filter(Boolean).join(' ').toLowerCase();
+  const nearIncidents = (incidentsByCamera.get(camera.id) || []).map((entry) => `${entry.incident.title} ${entry.incident.road}`);
+  const searchable = [camera.label, camera.agency, camera.imagePath, camera.videoUrl, camera.webUrl, camera.lat, camera.lng, ...(camera.collections || []), ...nearIncidents].filter(Boolean).join(' ').toLowerCase();
   return normalized.split(/\s+/).every((token) => searchable.includes(token));
 }
 
@@ -315,7 +391,15 @@ function refilter() {
     const values = activeCollections.map((id) => matchesCollection(camera, id));
     return collectionMode === 'all' ? values.every(Boolean) : values.some(Boolean);
   });
-  if (activeCollections.includes('unusual')) {
+  if (activeCollections.includes('incidents')) {
+    filtered.sort((a, b) => {
+      const ea = incidentsByCamera.get(a.id)?.[0];
+      const eb = incidentsByCamera.get(b.id)?.[0];
+      const sevDiff = (SEVERITY_RANK[eb?.incident.severity] || 0) - (SEVERITY_RANK[ea?.incident.severity] || 0);
+      if (sevDiff !== 0) return sevDiff;
+      return (ea?.distanceKm ?? Infinity) - (eb?.distanceKm ?? Infinity);
+    });
+  } else if (activeCollections.includes('unusual')) {
     filtered.sort((a, b) => (pulseObservation(b)?.score || 0) - (pulseObservation(a)?.score || 0));
   } else if (pinnedIds.size > 0) {
     filtered.sort((a, b) => (pinnedIds.has(b.id) ? 1 : 0) - (pinnedIds.has(a.id) ? 1 : 0));
@@ -333,14 +417,28 @@ function refilter() {
 
 function observationMeta(camera) {
   const observation = pulseObservation(camera);
-  if (!observation) return { text: camera.videoUrl ? 'Stream' : 'Still', title: '', changed: false };
-  const headline = observation.display?.headline || observation.reason || 'Visual change';
-  return { text: `Δ ${observation.score}`, title: headline, changed: true };
+  if (observation) {
+    const headline = observation.display?.headline || observation.reason || 'Visual change';
+    return { text: `Δ ${observation.score}`, title: headline, changed: true };
+  }
+  if (camera.videoUrl) return { text: 'Stream', title: '', changed: false };
+  if (camera.agency === 'wsdot') {
+    const dir = camera.direction && camera.direction !== 'B' ? ` · ${camera.direction}` : '';
+    return { text: `WSDOT${dir}`, title: '', changed: false };
+  }
+  return { text: 'SDOT', title: '', changed: false };
 }
 function cardMetaHtml(camera) {
   const meta = observationMeta(camera);
   const dot = `<i class="card-dot ${camera.videoUrl ? 'is-stream' : ''}" aria-hidden="true"></i>`;
   return { html: `${dot}<span class="card-meta-text">${escapeHtml(meta.text)}</span>`, meta };
+}
+function cardIncidentHtml(camera) {
+  const entry = incidentsByCamera.get(camera.id)?.[0];
+  if (!entry) return '';
+  const inc = entry.incident;
+  const dist = formatMiles(entry.distanceKm);
+  return `<span class="incident-badge" data-severity="${escapeHtml(inc.severity)}" title="${escapeHtml(inc.title)}">${escapeHtml(shortIncidentKind(inc.kind))} · ${dist}</span>`;
 }
 function card(camera, index) {
   const liveControl = camera.videoUrl
@@ -350,7 +448,9 @@ function card(camera, index) {
   const pinControl = `<button class="card-pin ${pinned ? 'is-pinned' : ''}" type="button" data-pin-camera="${escapeHtml(camera.id)}" aria-pressed="${pinned}" aria-label="${pinned ? 'Unpin' : 'Pin'} ${escapeHtml(camera.label)}" title="${pinned ? 'Unpin camera' : 'Pin camera'}">${pinned ? '★' : '☆'}</button>`;
   const { html, meta } = cardMetaHtml(camera);
   const titleHtml = highlightLabel(camera.label, search.value);
-  return `<article class="camera-card ${pinned ? 'is-pinned' : ''}" data-camera-id="${escapeHtml(camera.id)}"><div class="image-shell"><img src="${imageUrl(camera)}" alt="" width="480" height="270" ${index ? 'loading="lazy"' : 'fetchpriority="high"'} decoding="async">${liveControl}<span class="live-badge" hidden>LIVE</span></div><div class="card-copy"><h2><button class="camera-image-open" type="button" data-camera="${escapeHtml(camera.id)}">${titleHtml}</button></h2><span class="card-meta ${meta.changed ? 'is-changed' : ''}"${meta.title ? ` title="${escapeHtml(meta.title)}"` : ''}>${html}</span>${pinControl}</div></article>`;
+  const primaryIncident = incidentsByCamera.get(camera.id)?.[0]?.incident || null;
+  const incidentBadge = cardIncidentHtml(camera);
+  return `<article class="camera-card ${pinned ? 'is-pinned' : ''}${primaryIncident ? ' has-incident' : ''}" data-camera-id="${escapeHtml(camera.id)}"${primaryIncident ? ` data-incident-severity="${escapeHtml(primaryIncident.severity)}"` : ''}><div class="image-shell"><img src="${imageUrl(camera)}" alt="" width="480" height="270" ${index ? 'loading="lazy"' : 'fetchpriority="high"'} decoding="async">${liveControl}${incidentBadge}<span class="live-badge" hidden>LIVE</span></div><div class="card-copy"><h2><button class="camera-image-open" type="button" data-camera="${escapeHtml(camera.id)}">${titleHtml}</button></h2><span class="card-meta ${meta.changed ? 'is-changed' : ''}"${meta.title ? ` title="${escapeHtml(meta.title)}"` : ''}>${html}</span>${pinControl}</div></article>`;
 }
 function updateObservationBadges() {
   grid.querySelectorAll('.camera-card').forEach((cardEl) => {
@@ -362,6 +462,21 @@ function updateObservationBadges() {
     metaEl.classList.toggle('is-changed', meta.changed);
     if (meta.title) metaEl.title = meta.title;
     else metaEl.removeAttribute('title');
+
+    const primaryIncident = incidentsByCamera.get(camera.id)?.[0]?.incident || null;
+    cardEl.classList.toggle('has-incident', Boolean(primaryIncident));
+    if (primaryIncident) cardEl.dataset.incidentSeverity = primaryIncident.severity;
+    else delete cardEl.dataset.incidentSeverity;
+
+    const shell = cardEl.querySelector('.image-shell');
+    const existingBadge = shell?.querySelector('.incident-badge');
+    if (primaryIncident && shell) {
+      const nextHtml = cardIncidentHtml(camera);
+      if (existingBadge) existingBadge.outerHTML = nextHtml;
+      else shell.insertAdjacentHTML('beforeend', nextHtml);
+    } else if (existingBadge) {
+      existingBadge.remove();
+    }
   });
 }
 function setCardOffline(cardEl, camera, offline) {
@@ -484,11 +599,20 @@ function renderCollections() {
 
 function issueCount() { return [...health.values()].filter((h) => h.lastImageError || h.lastStreamError).length; }
 function unusualCount() { return pulseByCamera.size; }
+function activeIncidentCount() { return incidents.filter((item) => item.activeNow).length; }
 function updateCounts() {
   visibleCount.textContent = `${filtered.length} visible / ${cameras.length} total`;
   const unusual = unusualCount();
   const issues = issueCount();
-  statusLine.textContent = `${cameras.length} cameras · ${cameras.filter((c) => c.videoUrl).length} streams · ${source === 'arcgis' ? 'ArcGIS' : 'SDOT Socrata'} source${unusual ? ` · ${unusual} changed` : ''}`;
+  const incCount = activeIncidentCount();
+  const sourceLabel = source === 'sdot'
+    ? 'SDOT Socrata'
+    : source === 'wsdot'
+      ? 'WSDOT source'
+      : featureService !== DEFAULT_ARCGIS
+        ? 'ArcGIS source'
+        : 'SDOT + WSDOT';
+  statusLine.textContent = `${cameras.length} cameras · ${cameras.filter((c) => c.videoUrl).length} streams · ${sourceLabel}${incCount ? ` · ${incCount} incidents` : ''}${unusual ? ` · ${unusual} changed` : ''}`;
   const indicator = $('#issue-indicator');
   if (indicator) {
     indicator.hidden = issues === 0;
@@ -498,9 +622,16 @@ function updateCounts() {
 
 function renderDiagnostics() {
   if (!diagnostics) return;
-  diagnostics.innerHTML = `<div><span>Total cameras</span><strong>${cameras.length}</strong></div><div><span>Live streams</span><strong>${cameras.filter((c) => c.videoUrl).length}</strong></div><div><span>Pinned</span><strong>${pinnedIds.size}</strong></div><div><span>Visual changes</span><strong>${unusualCount()}</strong></div><div><span>Signal issues</span><strong>${issueCount()}</strong></div><div><span>Last feed sync</span><strong>${new Date(lastSync).toLocaleTimeString()}</strong></div><div class="diagnostics-actions"><button id="refresh-feed" type="button" class="chip accent">Refresh feed</button><button id="refresh-pulse" type="button" class="chip">Refresh Pulse</button></div>`;
+  const wsdotCount = cameras.filter((c) => c.agency === 'wsdot' || c.collections?.includes('wsdot')).length;
+  const sdotCount = cameras.length - wsdotCount;
+  const incCount = activeIncidentCount();
+  const incStatus = incidentsMeta
+    ? `${incCount} (${incidentsMeta.wsdot?.ok ? 'WSDOT' : 'WSDOT err'} / ${incidentsMeta.seattle911?.ok ? '911' : '911 err'})`
+    : `${incCount}`;
+  diagnostics.innerHTML = `<div><span>Total cameras</span><strong>${cameras.length} (${sdotCount} SDOT · ${wsdotCount} WSDOT)</strong></div><div><span>Live streams</span><strong>${cameras.filter((c) => c.videoUrl).length}</strong></div><div><span>Active incidents</span><strong>${escapeHtml(incStatus)}</strong></div><div><span>Pinned</span><strong>${pinnedIds.size}</strong></div><div><span>Visual changes</span><strong>${unusualCount()}</strong></div><div><span>Signal issues · Sync</span><strong>${issueCount()} · ${new Date(lastSync).toLocaleTimeString()}</strong></div><div class="diagnostics-actions"><button id="refresh-feed" type="button" class="chip accent">Refresh feed</button><button id="refresh-pulse" type="button" class="chip">Refresh Pulse</button><button id="refresh-incidents" type="button" class="chip">Refresh incidents</button></div>`;
   $('#refresh-feed')?.addEventListener('click', () => loadCameras(true));
   $('#refresh-pulse')?.addEventListener('click', () => loadPulse(true));
+  $('#refresh-incidents')?.addEventListener('click', () => loadIncidents(true));
 }
 
 function syncCollectionModeUi() {
@@ -530,10 +661,14 @@ function setSettingsOpen(open, scrollToTop = false) {
 
 function syncSourceControls() {
   const isArc = source === 'arcgis';
-  $('#source-arcgis').classList.toggle('active', isArc);
-  $('#source-arcgis').setAttribute('aria-pressed', String(isArc));
-  $('#source-sdot').classList.toggle('active', !isArc);
-  $('#source-sdot').setAttribute('aria-pressed', String(!isArc));
+  const isWsdot = source === 'wsdot';
+  const isSdot = source === 'sdot';
+  $('#source-arcgis')?.classList.toggle('active', isArc);
+  $('#source-arcgis')?.setAttribute('aria-pressed', String(isArc));
+  $('#source-wsdot')?.classList.toggle('active', isWsdot);
+  $('#source-wsdot')?.setAttribute('aria-pressed', String(isWsdot));
+  $('#source-sdot')?.classList.toggle('active', isSdot);
+  $('#source-sdot')?.setAttribute('aria-pressed', String(isSdot));
   const urlInput = $('#arcgis-url');
   if (urlInput) urlInput.disabled = !isArc;
 }
@@ -649,6 +784,8 @@ function catalogSignature(list) {
     .map((camera) => [
       camera.id,
       camera.label,
+      camera.agency || '',
+      camera.direction || '',
       camera.imagePath,
       camera.videoUrl || '',
       camera.directVideoUrl || '',
@@ -683,12 +820,14 @@ async function loadCameras(force = false) {
     window.__CAMERAS__ = next;
     catalogReady = true;
     lastSync = Date.now();
+    computeIncidentJoins();
     if (upgradingBootstrap && !search.value && !activeCollections.length && !pinnedIds.size && isTileView()) {
       filtered = cameras;
       visible = initialVisibleCount();
       renderGrid(false);
       renderCollections();
       updateCounts();
+      updateObservationBadges();
       updateUrl();
     } else {
       refilter();
@@ -698,6 +837,7 @@ async function loadCameras(force = false) {
         if (liveGridEnabled) queueMicrotask(syncLiveGrid);
       }
     }
+    if (incidents.length) renderPulse();
     if (!settings.hidden) renderDiagnostics();
   } catch (error) {
     sourceError.textContent = error instanceof Error ? error.message : 'Camera feed unavailable';
@@ -784,7 +924,7 @@ function ensureHlsScript() {
 }
 
 const SEATTLE_CENTER = [-122.3321, 47.612];
-const SEATTLE_ZOOM = 11.8;
+const SEATTLE_ZOOM = 11.4;
 const OPENFREEMAP_DARK_STYLE = 'https://tiles.openfreemap.org/styles/dark';
 const FALLBACK_RASTER_STYLE = {
   version: 8,
@@ -808,6 +948,7 @@ const FALLBACK_RASTER_STYLE = {
 };
 let mapEventsBound = false;
 let usedFallbackStyle = false;
+let incidentMarkers = [];
 
 function moveMapTo(options) {
   if (!map) return;
@@ -864,6 +1005,23 @@ function buildCameraGeoJson(list) {
   };
 }
 
+function buildIncidentLinesGeoJson(list) {
+  return {
+    type: 'FeatureCollection',
+    features: list
+      .filter((inc) => inc.activeNow && Array.isArray(inc.line) && inc.line.length >= 2)
+      .map((inc) => ({
+        type: 'Feature',
+        geometry: { type: 'LineString', coordinates: inc.line },
+        properties: {
+          id: inc.id,
+          severity: inc.severity,
+          activeIncident: inc.id === activeIncidentId,
+        },
+      })),
+  };
+}
+
 function updateSelectedMapHalo() {
   if (!map || !mapSourceReady || !map.getLayer('camera-points-selected')) return;
   map.setFilter('camera-points-selected', ['==', ['get', 'id'], selectedMapCameraId || '']);
@@ -892,12 +1050,17 @@ function openMapPreview(id) {
     preview = $('#map-preview');
   }
   const obs = pulseObservation(camera);
+  const nearEntry = incidentsByCamera.get(camera.id)?.[0];
   const pinned = pinnedIds.has(camera.id);
   const metaText = obs
     ? `Visual change ${obs.score}/100 · ${obs.display?.headline || obs.reason || 'Observed change'}`
-    : camera.videoUrl
-      ? 'Live HLS stream available'
-      : 'Snapshot camera';
+    : nearEntry
+      ? `${shortIncidentKind(nearEntry.incident.kind)} (${formatMiles(nearEntry.distanceKm)}) · ${nearEntry.incident.title}`
+      : camera.videoUrl
+        ? 'Live HLS stream available'
+        : camera.agency === 'wsdot'
+          ? 'WSDOT highway camera'
+          : 'SDOT snapshot camera';
   preview.hidden = false;
   preview.innerHTML = `<div class="map-preview-media"><img src="${imageUrl(camera, 480, true)}" alt="${escapeHtml(camera.label)}" width="480" height="270"><button type="button" class="map-preview-close" data-close-preview aria-label="Close camera preview">×</button></div><div class="map-preview-body"><div class="map-preview-head"><strong>${escapeHtml(camera.label)}</strong><button type="button" class="card-pin ${pinned ? 'is-pinned' : ''}" data-pin-camera="${escapeHtml(camera.id)}" aria-pressed="${pinned}" aria-label="${pinned ? 'Unpin' : 'Pin'} ${escapeHtml(camera.label)}" title="${pinned ? 'Unpin camera' : 'Pin camera'}">${pinned ? '★' : '☆'}</button></div><p class="map-preview-meta">${escapeHtml(metaText)}</p><div class="map-preview-actions"><button type="button" class="chip accent" data-preview-inspect="${escapeHtml(camera.id)}">Inspect &amp; Time Machine →</button></div></div>`;
   preview.querySelector('[data-close-preview]')?.addEventListener('click', closeMapPreview);
@@ -977,6 +1140,25 @@ function syncClusterMarkers(force = false) {
 function setupMapLayers() {
   if (!map || map.getSource('cameras')) return;
   tuneBasemapContrast();
+  map.addSource('incident-lines', {
+    type: 'geojson',
+    data: buildIncidentLinesGeoJson([]),
+  });
+  map.addLayer({
+    id: 'incident-lines-layer',
+    type: 'line',
+    source: 'incident-lines',
+    layout: {
+      'line-cap': 'round',
+      'line-join': 'round',
+    },
+    paint: {
+      'line-width': ['case', ['==', ['get', 'activeIncident'], true], 5, 3],
+      'line-color': ['case', ['==', ['get', 'severity'], 'high'], '#e5484d', '#e89c31'],
+      'line-opacity': 0.84,
+      'line-dasharray': [2, 1.5],
+    },
+  });
   map.addSource('cameras', {
     type: 'geojson',
     data: buildCameraGeoJson([]),
@@ -1038,12 +1220,19 @@ function setupMapLayers() {
     mapEventsBound = true;
     map.on('mouseenter', 'camera-points', () => { map.getCanvas().style.cursor = 'pointer'; });
     map.on('mouseleave', 'camera-points', () => { map.getCanvas().style.cursor = ''; });
+    map.on('mouseenter', 'incident-lines-layer', () => { map.getCanvas().style.cursor = 'pointer'; });
+    map.on('mouseleave', 'incident-lines-layer', () => { map.getCanvas().style.cursor = ''; });
     map.on('click', 'camera-points', (event) => {
       const id = event.features?.[0]?.properties?.id;
       if (id) openMapPreview(id);
     });
+    map.on('click', 'incident-lines-layer', (event) => {
+      const id = event.features?.[0]?.properties?.id;
+      if (id) openIncidentOnMap(id);
+    });
     map.on('click', (event) => {
-      const hit = map.queryRenderedFeatures(event.point, { layers: ['camera-points', 'camera-clusters'] });
+      const queryLayers = ['camera-points', 'camera-clusters', 'incident-lines-layer'].filter((id) => map.getLayer(id));
+      const hit = queryLayers.length ? map.queryRenderedFeatures(event.point, { layers: queryLayers }) : [];
       if (!hit.length) closeMapPreview();
     });
     map.on('render', scheduleClusterSync);
@@ -1071,12 +1260,12 @@ async function ensureMap() {
         'https://unpkg.com/maplibre-gl@5.19.0/dist/maplibre-gl.js',
         'sha384-pEfbADcwebVj4NNOvWFLUkm+FiGTICE5bChpV647czG7OpSqcHNgxM8QawfAkbRO',
       );
-      mapEl.innerHTML = '<div id="map-canvas"></div><div class="map-hud"><strong id="map-count"></strong><button id="fit-map" type="button" class="chip">Fit cameras</button><button id="seattle-map" type="button" class="chip">Seattle</button><button id="map-reset-filters" type="button" class="chip accent" hidden>Reset filters</button></div><div class="map-legend" aria-label="Map marker legend"><span><i class="legend-dot" aria-hidden="true"></i>Still</span><span><i class="legend-dot is-live" aria-hidden="true"></i>Stream</span><span><i class="legend-dot is-changed" aria-hidden="true"></i>Changed</span><span><i class="legend-dot is-issue" aria-hidden="true"></i>Issue</span></div>';
+      mapEl.innerHTML = '<div id="map-canvas"></div><div class="map-hud"><strong id="map-count"></strong><button id="fit-map" type="button" class="chip">Fit cameras</button><button id="seattle-map" type="button" class="chip">Seattle</button><button id="map-reset-filters" type="button" class="chip accent" hidden>Reset filters</button></div><div class="map-legend" aria-label="Map marker legend"><span><i class="legend-dot" aria-hidden="true"></i>Still</span><span><i class="legend-dot is-live" aria-hidden="true"></i>Stream</span><span><i class="legend-dot is-changed" aria-hidden="true"></i>Changed</span><span><i class="legend-dot is-issue" aria-hidden="true"></i>Issue</span><span><i class="legend-dot is-incident" aria-hidden="true"></i>Incident</span></div>';
       map = new maplibregl.Map({
         container: 'map-canvas',
         center: SEATTLE_CENTER,
         zoom: SEATTLE_ZOOM,
-        minZoom: 9,
+        minZoom: 8.5,
         maxZoom: 18,
         attributionControl: true,
         style: OPENFREEMAP_DARK_STYLE,
@@ -1109,18 +1298,35 @@ function renderMapMarkers() {
   if (!map) return;
   mapMarkers.forEach((marker) => marker.remove());
   mapMarkers = [];
+  incidentMarkers.forEach((marker) => marker.remove());
+  incidentMarkers = [];
+
   const filteredMappable = filtered.filter((camera) => Number.isFinite(camera.lat) && Number.isFinite(camera.lng));
   const activeEvent = pulseEventById(activePulseEventId);
-  const eventMembers = pulseEventCameras(activeEvent);
-  const eventIds = new Set(activeEvent?.cameraIds || []);
-  const mappable = activeEvent
+  const activeIncident = incidentById(activeIncidentId);
+  const eventMembers = activeEvent
+    ? pulseEventCameras(activeEvent)
+    : activeIncident
+      ? (camerasByIncident.get(activeIncident.id) || [])
+        .map((entry) => entry.camera)
+        .filter((camera) => Number.isFinite(camera.lat) && Number.isFinite(camera.lng))
+      : [];
+  const highlightedIds = new Set(eventMembers.map((c) => c.id));
+  const hasHighlight = Boolean(activeEvent || activeIncident);
+  const mappable = hasHighlight
     ? [...new Map([...filteredMappable, ...eventMembers].map((camera) => [camera.id, camera])).values()]
     : filteredMappable;
+  const activeIncidents = incidents.filter((item) => item.activeNow);
+
   const countEl = $('#map-count');
   if (countEl) {
-    countEl.textContent = activeEvent
-      ? `${eventMembers.length} in active area · ${filteredMappable.length} filtered`
-      : `${mappable.length} active cameras`;
+    if (activeEvent) {
+      countEl.textContent = `${eventMembers.length} in active area · ${filteredMappable.length} filtered`;
+    } else if (activeIncident) {
+      countEl.textContent = `${eventMembers.length} near incident · ${activeIncidents.length} active incidents`;
+    } else {
+      countEl.textContent = `${mappable.length} cameras${activeIncidents.length ? ` · ${activeIncidents.length} active incidents` : ''}`;
+    }
   }
   const resetBtn = $('#map-reset-filters');
   if (resetBtn) resetBtn.hidden = !(filtered.length === 0 && (search.value.trim() || activeCollections.length));
@@ -1131,30 +1337,53 @@ function renderMapMarkers() {
 
   if (mapSourceReady) {
     const src = map.getSource('cameras');
-    if (src) src.setData(buildCameraGeoJson(activeEvent ? mappable.filter((c) => !eventIds.has(c.id)) : mappable));
+    if (src) src.setData(buildCameraGeoJson(hasHighlight ? mappable.filter((c) => !highlightedIds.has(c.id)) : mappable));
     if (map.getLayer('camera-points')) {
-      map.setPaintProperty('camera-points', 'circle-opacity', activeEvent ? 0.28 : 1);
-      map.setPaintProperty('camera-points', 'circle-stroke-opacity', activeEvent ? 0.28 : 1);
+      map.setPaintProperty('camera-points', 'circle-opacity', hasHighlight ? 0.28 : 1);
+      map.setPaintProperty('camera-points', 'circle-stroke-opacity', hasHighlight ? 0.28 : 1);
     }
+    const lineSrc = map.getSource('incident-lines');
+    if (lineSrc) lineSrc.setData(buildIncidentLinesGeoJson(incidents));
     updateSelectedMapHalo();
     map.once('idle', syncClusterMarkers);
     syncClusterMarkers();
   }
 
-  // Render active Pulse event members as high-priority DOM buttons above clusters
+  // Render active Pulse or Incident member cameras as high-priority DOM buttons above clusters
   for (const camera of eventMembers) {
     const el = document.createElement('button');
     el.type = 'button';
     el.className = `camera-marker ${camera.videoUrl ? 'live' : ''} ${getHealth(camera).lastImageError ? 'issue' : ''} ${isUnusual(camera) ? 'changed' : ''} event-active`;
     el.title = camera.label;
-    el.setAttribute('aria-label', `Active area camera: ${camera.label}`);
+    el.setAttribute('aria-label', `${activeIncident ? 'Incident nearby camera' : 'Active area camera'}: ${camera.label}`);
     el.addEventListener('click', (event) => {
       event.stopPropagation();
       openMapPreview(camera.id);
     });
     mapMarkers.push(new maplibregl.Marker({ element: el }).setLngLat([camera.lng, camera.lat]).addTo(map));
   }
+
+  // Render active road incident markers (WSDOT + Seattle 911)
+  for (const incident of activeIncidents) {
+    if (!Number.isFinite(incident.lat) || !Number.isFinite(incident.lng)) continue;
+    const el = document.createElement('button');
+    el.type = 'button';
+    const isSelected = incident.id === activeIncidentId;
+    el.className = `incident-marker${isSelected ? ' is-selected' : ''}`;
+    el.dataset.severity = incident.severity;
+    el.dataset.kind = incident.kind;
+    el.title = `${incident.sourceLabel}: ${incident.title}`;
+    el.setAttribute('aria-label', `${incident.sourceLabel} ${incident.category}: ${incident.title}`);
+    el.innerHTML = '<span class="incident-diamond" aria-hidden="true">!</span>';
+    el.addEventListener('click', (event) => {
+      event.stopPropagation();
+      openIncidentOnMap(incident.id);
+    });
+    incidentMarkers.push(new maplibregl.Marker({ element: el }).setLngLat([incident.lng, incident.lat]).addTo(map));
+  }
+
   renderPulseEventHud();
+  renderIncidentHud();
 }
 
 function fitMap() {
@@ -1528,6 +1757,11 @@ function findFrameIndexNear(frames, targetTs) {
 function pickComparisonIndex(camera, frames) {
   if (frames.length <= 1) return 0;
   if (timeMachineMode === 'history' && focusHistory.index < frames.length - 1) return focusHistory.index;
+  const primaryIncident = incidentsByCamera.get(camera.id)?.[0]?.incident;
+  if (primaryIncident && primaryIncident.reportedAt >= frames[0].capturedAt - 30 * 60 * 1000) {
+    const idx = findFrameIndexNear(frames, primaryIncident.reportedAt - 10 * 60 * 1000);
+    if (idx < frames.length - 1) return idx;
+  }
   const obsBefore = pulseObservation(camera)?.evidence?.beforeCapturedAt;
   if (obsBefore) {
     const idx = findFrameIndexNear(frames, obsBefore);
@@ -1658,6 +1892,47 @@ function startTimelapse(camera) {
   step();
 }
 
+function renderTimeMachineView(camera) {
+  const section = $('#time-machine');
+  if (!section || !focusHistory || focusHistory.cameraId !== camera.id) return;
+  const frames = focusHistory.frames;
+  if (!frames.length) {
+    section.innerHTML = '<div class="time-machine-empty"><strong>Traffic Time Machine</strong><span>History is warming up. New frames arrive about every five to six minutes.</span></div>';
+    return;
+  }
+  const first = timeLabel(frames[0].capturedAt);
+  const last = timeLabel(frames.at(-1).capturedAt);
+  const spanMin = Math.round((frames.at(-1).capturedAt - frames[0].capturedAt) / 60000);
+  const primaryIncident = incidentsByCamera.get(camera.id)?.[0]?.incident;
+  const incidentRelevant = Boolean(primaryIncident && primaryIncident.reportedAt >= frames[0].capturedAt - 30 * 60 * 1000);
+  const presets = [];
+  if (incidentRelevant) {
+    presets.push(`<button type="button" class="chip accent-incident" data-jump-before-incident title="Jump ~10 minutes before ${escapeHtml(primaryIncident.category)} (${timeLabel(primaryIncident.reportedAt)})">Before incident</button>`);
+  }
+  if (spanMin >= 15) presets.push('<button type="button" class="chip" data-jump-mins="15">-15m</button>');
+  if (spanMin >= 55) presets.push('<button type="button" class="chip" data-jump-mins="60">-1h</button>');
+  if (frames.length > 1) presets.push('<button type="button" class="chip" data-jump-earliest>Earliest</button>');
+
+  section.innerHTML = `<div class="time-machine-head"><div><p class="focus-kicker">Traffic Time Machine</p><strong id="history-current-label">Now</strong></div><span>${frames.length} captures · ${first}–${last}${incidentRelevant ? ` · Incident ${timeLabel(primaryIncident.reportedAt)}` : ''}</span></div><input id="history-scrubber" class="history-scrubber" type="range" min="0" max="${frames.length}" value="${focusHistory.index}" aria-label="Historical camera time"><div class="time-machine-actions"><button id="history-now" type="button" class="chip ${timeMachineMode === 'now' ? 'active accent' : ''}" aria-pressed="${timeMachineMode === 'now'}">Now</button><button id="history-compare" type="button" class="chip ${timeMachineMode === 'compare' ? 'active accent' : ''}" aria-pressed="${timeMachineMode === 'compare'}">Before / After</button><button id="history-timelapse" type="button" class="chip ${timeMachineMode === 'timelapse' ? 'active accent' : ''}" aria-pressed="${timeMachineMode === 'timelapse'}">${timeMachineMode === 'timelapse' ? 'Stop timelapse' : 'Timelapse'}</button>${presets.length ? `<div class="time-machine-presets">${presets.join('')}</div>` : ''}</div>`;
+  $('#history-scrubber')?.addEventListener('input', (event) => showHistoryFrame(camera, Number(event.target.value)));
+  $('#history-now')?.addEventListener('click', () => showCurrentFocus(camera));
+  $('#history-compare')?.addEventListener('click', () => showComparison(camera));
+  $('#history-timelapse')?.addEventListener('click', () => startTimelapse(camera));
+  section.querySelector('[data-jump-before-incident]')?.addEventListener('click', () => {
+    if (!primaryIncident) return;
+    const idx = findFrameIndexNear(frames, primaryIncident.reportedAt - 10 * 60 * 1000);
+    showHistoryFrame(camera, idx);
+  });
+  section.querySelectorAll('[data-jump-mins]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mins = Number(btn.dataset.jumpMins);
+      const idx = findFrameIndexNear(frames, frames.at(-1).capturedAt - mins * 60000);
+      showHistoryFrame(camera, idx);
+    });
+  });
+  section.querySelector('[data-jump-earliest]')?.addEventListener('click', () => showHistoryFrame(camera, 0));
+}
+
 async function loadTimeMachine(camera) {
   focusHistory = { cameraId: camera.id, frames: [], index: 0 };
   timeMachineMode = 'now';
@@ -1670,31 +1945,7 @@ async function loadTimeMachine(camera) {
     const frames = Array.isArray(data.frames) ? data.frames : [];
     if (focusedId !== camera.id) return;
     focusHistory = { cameraId: camera.id, frames, index: frames.length };
-    if (!frames.length) {
-      section.innerHTML = '<div class="time-machine-empty"><strong>Traffic Time Machine</strong><span>History is warming up. New frames arrive about every five minutes.</span></div>';
-      return;
-    }
-    const first = timeLabel(frames[0].capturedAt);
-    const last = timeLabel(frames.at(-1).capturedAt);
-    const spanMin = Math.round((frames.at(-1).capturedAt - frames[0].capturedAt) / 60000);
-    const presets = [];
-    if (spanMin >= 15) presets.push('<button type="button" class="chip" data-jump-mins="15">-15m</button>');
-    if (spanMin >= 55) presets.push('<button type="button" class="chip" data-jump-mins="60">-1h</button>');
-    if (frames.length > 1) presets.push('<button type="button" class="chip" data-jump-earliest>Earliest</button>');
-
-    section.innerHTML = `<div class="time-machine-head"><div><p class="focus-kicker">Traffic Time Machine</p><strong id="history-current-label">Now</strong></div><span>${frames.length} captures · ${first}–${last}</span></div><input id="history-scrubber" class="history-scrubber" type="range" min="0" max="${frames.length}" value="${frames.length}" aria-label="Historical camera time"><div class="time-machine-actions"><button id="history-now" type="button" class="chip active accent" aria-pressed="true">Now</button><button id="history-compare" type="button" class="chip" aria-pressed="false">Before / After</button><button id="history-timelapse" type="button" class="chip" aria-pressed="false">Timelapse</button>${presets.length ? `<div class="time-machine-presets">${presets.join('')}</div>` : ''}</div>`;
-    $('#history-scrubber')?.addEventListener('input', (event) => showHistoryFrame(camera, Number(event.target.value)));
-    $('#history-now')?.addEventListener('click', () => showCurrentFocus(camera));
-    $('#history-compare')?.addEventListener('click', () => showComparison(camera));
-    $('#history-timelapse')?.addEventListener('click', () => startTimelapse(camera));
-    section.querySelectorAll('[data-jump-mins]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const mins = Number(btn.dataset.jumpMins);
-        const idx = findFrameIndexNear(frames, frames.at(-1).capturedAt - mins * 60000);
-        showHistoryFrame(camera, idx);
-      });
-    });
-    section.querySelector('[data-jump-earliest]')?.addEventListener('click', () => showHistoryFrame(camera, 0));
+    renderTimeMachineView(camera);
   } catch {
     if (focusedId === camera.id) {
       section.innerHTML = '<div class="time-machine-empty"><strong>Traffic Time Machine</strong><span>Historical frames are temporarily unavailable.</span></div>';
@@ -1702,7 +1953,7 @@ async function loadTimeMachine(camera) {
   }
 }
 
-/* Seattle Pulse (collapsed compact operator ticker + expandable drawer) */
+/* Seattle Pulse & Live Road Incidents */
 function pulseCamera(item) { return cameraById(item.cameraId); }
 function pulseEventById(id) {
   if (!id) return null;
@@ -1710,6 +1961,10 @@ function pulseEventById(id) {
 }
 function pulseEventCameras(event) {
   return (event?.cameraIds || []).map(cameraById).filter((camera) => camera && Number.isFinite(camera.lat) && Number.isFinite(camera.lng));
+}
+function incidentById(id) {
+  if (!id) return null;
+  return incidents.find((item) => item.id === id) || null;
 }
 function renderPulseEventHud() {
   if (!mapEl) return;
@@ -1727,6 +1982,26 @@ function renderPulseEventHud() {
   hud.innerHTML = `<div class="pulse-event-hud-head"><div><p class="focus-kicker">Active area</p><strong>${escapeHtml(event.title)}</strong><span>${event.cameraCount} cameras · ${escapeHtml(event.confidence)} confidence · ${pulseTime(event.lastObservedAt)}</span></div><button type="button" class="pulse-event-clear" data-clear-pulse-event aria-label="Clear active area">×</button></div><p>${escapeHtml(event.detail)}</p><div class="pulse-event-members">${memberButtons}</div><small>Correlated visual observations only. Open a camera for its evidence and time machine.</small>`;
   hud.querySelectorAll('[data-event-camera]').forEach((button) => button.addEventListener('click', () => openFocus(button.dataset.eventCamera)));
   hud.querySelector('[data-clear-pulse-event]')?.addEventListener('click', clearPulseEvent);
+}
+function renderIncidentHud() {
+  if (!mapEl) return;
+  let hud = $('#incident-hud');
+  if (!hud) {
+    mapEl.insertAdjacentHTML('beforeend', '<aside id="incident-hud" class="incident-hud" hidden></aside>');
+    hud = $('#incident-hud');
+  }
+  const incident = incidentById(activeIncidentId);
+  mapEl.classList.toggle('has-incident-hud', Boolean(incident));
+  if (!incident) { hud.hidden = true; hud.innerHTML = ''; return; }
+  hud.dataset.severity = incident.severity;
+  const nearEntries = camerasByIncident.get(incident.id) || [];
+  const memberButtons = nearEntries
+    .map(({ camera, distanceKm }) => `<button type="button" class="pulse-event-camera" data-incident-hud-camera="${escapeHtml(camera.id)}">${escapeHtml(camera.label)} (${formatMiles(distanceKm)})</button>`)
+    .join('');
+  hud.hidden = false;
+  hud.innerHTML = `<div class="pulse-event-hud-head"><div><p class="focus-kicker">${escapeHtml(incident.sourceLabel)} · ${escapeHtml(shortIncidentKind(incident.kind))}</p><strong>${escapeHtml(incident.title)}</strong><span>${timeLabel(incident.reportedAt)} · ${pulseTime(incident.reportedAt)}</span></div><button type="button" class="pulse-event-clear" data-clear-incident aria-label="Clear selected incident">×</button></div><p>${escapeHtml(incident.detail)}</p>${memberButtons ? `<div class="pulse-event-members">${memberButtons}</div>` : '<small>No geocoded cameras within 1.5 km.</small>'}<small>Open a nearby camera to inspect live feed and pre-incident Time Machine.</small>`;
+  hud.querySelectorAll('[data-incident-hud-camera]').forEach((button) => button.addEventListener('click', () => openFocus(button.dataset.incidentHudCamera)));
+  hud.querySelector('[data-clear-incident]')?.addEventListener('click', clearIncidentSelection);
 }
 function focusPulseEvent(event = pulseEventById(activePulseEventId)) {
   if (!map || !event) return;
@@ -1747,9 +2022,31 @@ function focusPulseEvent(event = pulseEventById(activePulseEventId)) {
   }
   if (event.center) moveMapTo({ center: [event.center.lng, event.center.lat], zoom: 13 });
 }
+function focusIncidentOnMap(incident = incidentById(activeIncidentId)) {
+  if (!map || !incident) return;
+  const members = (camerasByIncident.get(incident.id) || [])
+    .map((entry) => entry.camera)
+    .filter((camera) => Number.isFinite(camera.lat) && Number.isFinite(camera.lng));
+  const bounds = new maplibregl.LngLatBounds();
+  bounds.extend([incident.lng, incident.lat]);
+  if (Array.isArray(incident.line)) {
+    incident.line.forEach((pt) => { if (Array.isArray(pt) && pt.length >= 2) bounds.extend([pt[0], pt[1]]); });
+  }
+  members.forEach((camera) => bounds.extend([camera.lng, camera.lat]));
+  if (!members.length && (!incident.line || !incident.line.length)) {
+    moveMapTo({ center: [incident.lng, incident.lat], zoom: 13.5 });
+    return;
+  }
+  map.fitBounds(bounds, {
+    padding: matchMedia('(max-width:640px)').matches ? 60 : 104,
+    maxZoom: 14.5,
+    duration: prefersReducedMotion() ? 0 : 600,
+  });
+}
 async function openPulseEvent(id) {
   const event = pulseEventById(id);
   if (!event) return;
+  activeIncidentId = null;
   activePulseEventId = id;
   renderPulse();
   setView('map');
@@ -1757,8 +2054,25 @@ async function openPulseEvent(id) {
   renderMapMarkers();
   focusPulseEvent(event);
 }
+async function openIncidentOnMap(id) {
+  const incident = incidentById(id);
+  if (!incident) return;
+  activePulseEventId = null;
+  activeIncidentId = id;
+  selectedMapCameraId = null;
+  renderPulse();
+  setView('map');
+  await ensureMap();
+  renderMapMarkers();
+  focusIncidentOnMap(incident);
+}
 function clearPulseEvent() {
   activePulseEventId = null;
+  renderPulse();
+  if (view === 'map') { renderMapMarkers(); fitMap(); }
+}
+function clearIncidentSelection() {
+  activeIncidentId = null;
   renderPulse();
   if (view === 'map') { renderMapMarkers(); fitMap(); }
 }
@@ -1770,12 +2084,39 @@ function confidenceLabel(value) {
   return value === 'high' ? 'high confidence' : value === 'moderate' ? 'moderate confidence' : '';
 }
 
+function renderIncidentsSectionHtml(activeList, scheduledList) {
+  if (!activeList.length && !scheduledList.length) return '';
+  const activeCards = activeList.slice(0, 12).map((incident) => {
+    const cams = (camerasByIncident.get(incident.id) || []).slice(0, 3);
+    const camButtons = cams.map(({ camera, distanceKm }) => (
+      `<button type="button" class="drawer-incident-cam" data-incident-camera="${escapeHtml(camera.id)}" title="${escapeHtml(camera.label)}">${escapeHtml(camera.label)} · ${formatMiles(distanceKm)}</button>`
+    )).join('');
+    return `<article class="drawer-incident-card" data-severity="${escapeHtml(incident.severity)}"><div class="drawer-incident-top"><span class="drawer-incident-meta">${escapeHtml(incident.sourceLabel)} · ${escapeHtml(shortIncidentKind(incident.kind))} · ${pulseTime(incident.reportedAt)}</span><button type="button" class="chip" data-incident-pill="${escapeHtml(incident.id)}">Map →</button></div><strong>${escapeHtml(incident.title)}</strong><p>${escapeHtml(incident.detail)}</p>${camButtons ? `<div class="drawer-incident-cams">${camButtons}</div>` : ''}</article>`;
+  }).join('');
+
+  const scheduledHtml = scheduledList.length
+    ? `<div class="drawer-scheduled"><button type="button" class="chip" data-toggle-scheduled aria-expanded="${showScheduledIncidents}">Planned roadwork (${scheduledList.length})</button>${showScheduledIncidents ? `<div class="drawer-scheduled-list">${scheduledList.slice(0, 8).map((inc) => `<div class="drawer-scheduled-item"><strong>${escapeHtml(inc.title)}</strong><span>${escapeHtml(inc.detail)}</span></div>`).join('')}</div>` : ''}</div>`
+    : '';
+
+  return `<div class="drawer-incidents"><div class="drawer-incidents-head"><strong>Active road incidents (${activeList.length})</strong>${scheduledList.length ? `<span>+${scheduledList.length} planned</span>` : ''}</div>${activeCards ? `<div class="drawer-incident-grid">${activeCards}</div>` : '<div class="pulse-empty">No active incidents reported right now.</div>'}${scheduledHtml}</div>`;
+}
+
 function renderPulse() {
   if (!pulseEl) return;
+  const activeList = incidents.filter((item) => item.activeNow);
+  const scheduledList = incidents.filter((item) => !item.activeNow);
+  const incidentPills = activeList.slice(0, 4).map((incident) => {
+    const active = incident.id === activeIncidentId;
+    return `<button type="button" class="incident-pill ${active ? 'active' : ''}" data-incident-pill="${escapeHtml(incident.id)}" data-severity="${escapeHtml(incident.severity)}" data-kind="${escapeHtml(incident.kind)}" aria-pressed="${active}"><span class="phase2-event-copy"><strong>${escapeHtml(incident.road)} · ${escapeHtml(shortIncidentKind(incident.kind))}</strong><span>${pulseTime(incident.reportedAt)}</span></span><span class="phase2-event-action">Map →</span></button>`;
+  }).join('');
+
   if (!pulse) {
-    pulseEl.innerHTML = '<div class="pulse-bar pulse-loading"><div class="pulse-summary"><span class="pulse-kicker">Pulse</span><strong>Checking city activity…</strong></div><div class="pulse-controls"><button id="pulse-refresh" type="button" class="chip">Refresh</button></div></div>';
+    const detailsCount = activeList.length;
+    const incidentsDrawer = renderIncidentsSectionHtml(activeList, scheduledList);
+    pulseEl.innerHTML = `<div class="pulse-bar pulse-loading" ${activeList.some((i) => i.severity === 'high') ? 'data-incident-alert="high"' : ''}><div class="pulse-summary"><span class="pulse-kicker">Pulse</span><strong>${activeList.length ? `${activeList.length} active` : 'Checking city activity…'}</strong>${incidentPills ? `<div class="phase2-incidents" aria-label="Active road incidents">${incidentPills}</div>` : ''}</div><div class="pulse-controls">${detailsCount ? `<button id="pulse-expand" type="button" class="chip ${pulseExpanded ? 'active' : ''}" aria-expanded="${pulseExpanded}" aria-controls="pulse-drawer" data-pulse-count="${detailsCount}">${pulseExpanded ? 'Hide feed' : `Details (${detailsCount})`}</button>` : ''}<button id="pulse-refresh" type="button" class="chip">Refresh</button></div></div>${incidentsDrawer ? `<div id="pulse-drawer" class="pulse-drawer" ${pulseExpanded ? '' : 'hidden'}>${incidentsDrawer}<p class="pulse-method">Live WSDOT road alerts and Seattle Fire 911 traffic dispatches. Visual activity baselines loading…</p></div>` : ''}`;
     return;
   }
+
   const items = (pulse.items || []).filter((item) => pulseCamera(item)).slice(0, 6);
   const events = (pulse.events || []).slice(0, 6).map((event) => {
     const active = event.id === activePulseEventId;
@@ -1787,16 +2128,24 @@ function renderPulse() {
     const detail = item.display?.detail || item.reason || '';
     const persistence = item.persistenceSamples >= 2 ? ` · ${item.persistenceSamples} captures` : '';
     const confidence = confidenceLabel(item.confidence);
-    return `<button type="button" class="pulse-card" data-pulse-camera="${escapeHtml(item.cameraId)}" data-observation-state="${escapeHtml(item.state || 'changing')}" data-observation-severity="${escapeHtml(item.severity || 'low')}"><span class="pulse-rank">#${index + 1}</span><span class="pulse-thumb"><img src="${imageUrl(camera, 480, true)}" alt="" width="160" height="90" loading="lazy"></span><span class="pulse-copy"><strong>${escapeHtml(camera.label)}</strong><small title="${escapeHtml(detail)}">${escapeHtml(headline)} · ${pulseTime(item.capturedAt)}${escapeHtml(persistence)}${confidence ? ` <span class="phase2-confidence">${escapeHtml(confidence)}</span>` : ''} · <span class="phase2-evidence">Inspect →</span></small></span><span class="pulse-score" title="${escapeHtml(detail)}">${item.score}</span></button>`;
+    const nearEntry = incidentsByCamera.get(item.cameraId)?.[0];
+    const corrBadge = nearEntry
+      ? `<span class="pulse-corroboration">${escapeHtml(shortIncidentKind(nearEntry.incident.kind))} · ${formatMiles(nearEntry.distanceKm)}</span>`
+      : '';
+    return `<button type="button" class="pulse-card" data-pulse-camera="${escapeHtml(item.cameraId)}" data-observation-state="${escapeHtml(item.state || 'changing')}" data-observation-severity="${escapeHtml(item.severity || 'low')}"><span class="pulse-rank">#${index + 1}</span><span class="pulse-thumb"><img src="${imageUrl(camera, 480, true)}" alt="" width="160" height="90" loading="lazy"></span><span class="pulse-copy"><strong>${escapeHtml(camera.label)}</strong><small title="${escapeHtml(detail)}">${escapeHtml(headline)} · ${pulseTime(item.capturedAt)}${escapeHtml(persistence)}${confidence ? ` <span class="phase2-confidence">${escapeHtml(confidence)}</span>` : ''} · <span class="phase2-evidence">Inspect →</span></small>${corrBadge}</span><span class="pulse-score" title="${escapeHtml(detail)}">${item.score}</span></button>`;
   }).join('');
 
   const summaryBits = [
+    activeList.length ? `${activeList.length} ${activeList.length === 1 ? 'incident' : 'incidents'}` : '',
     pulse.eventCount ? `${pulse.eventCount} active ${pulse.eventCount === 1 ? 'area' : 'areas'}` : '',
     `${pulse.activeCameras} active`,
     `${pulse.camerasAnalyzed} analyzed`,
   ].filter(Boolean).join(' · ');
 
-  pulseEl.innerHTML = `<div class="pulse-bar" data-state="${escapeHtml(pulse.state)}"><div class="pulse-summary"><span class="pulse-kicker">Pulse</span><strong>${escapeHtml(pulse.state)}</strong><span class="pulse-score-inline">${pulse.pulseScore}/100</span><span class="pulse-stats">${escapeHtml(summaryBits)}</span>${events ? `<div class="phase2-events" aria-label="Correlated active areas">${events}</div>` : ''}</div><div class="pulse-controls"><button id="pulse-expand" type="button" class="chip ${pulseExpanded ? 'active' : ''}" aria-expanded="${pulseExpanded}" aria-controls="pulse-drawer" data-pulse-count="${items.length}">${pulseExpanded ? 'Hide feed' : `Details${items.length ? ` (${items.length})` : ''}`}</button><button id="pulse-refresh" type="button" class="chip">Refresh</button></div></div><div id="pulse-drawer" class="pulse-drawer" ${pulseExpanded ? '' : 'hidden'}><div class="pulse-rail">${cards || '<div class="pulse-empty">History is still warming up.</div>'}</div><p class="pulse-method">Observed visual activity only — does not infer crashes, congestion, weather, or incidents.</p></div>`;
+  const totalDetails = activeList.length + items.length;
+  const incidentsDrawer = renderIncidentsSectionHtml(activeList, scheduledList);
+
+  pulseEl.innerHTML = `<div class="pulse-bar" data-state="${escapeHtml(pulse.state)}"${activeList.some((i) => i.severity === 'high') ? ' data-incident-alert="high"' : ''}><div class="pulse-summary"><span class="pulse-kicker">Pulse</span><strong>${escapeHtml(pulse.state)}</strong><span class="pulse-score-inline">${pulse.pulseScore}/100</span><span class="pulse-stats">${escapeHtml(summaryBits)}</span>${incidentPills ? `<div class="phase2-incidents" aria-label="Active road incidents">${incidentPills}</div>` : ''}${events ? `<div class="phase2-events" aria-label="Correlated active areas">${events}</div>` : ''}</div><div class="pulse-controls"><button id="pulse-expand" type="button" class="chip ${pulseExpanded ? 'active' : ''}" aria-expanded="${pulseExpanded}" aria-controls="pulse-drawer" data-pulse-count="${totalDetails}">${pulseExpanded ? 'Hide feed' : `Details${totalDetails ? ` (${totalDetails})` : ''}`}</button><button id="pulse-refresh" type="button" class="chip">Refresh</button></div></div><div id="pulse-drawer" class="pulse-drawer" ${pulseExpanded ? '' : 'hidden'}>${incidentsDrawer}<div class="pulse-rail">${cards || '<div class="pulse-empty">History is still warming up.</div>'}</div><p class="pulse-method">Visual activity from camera baselines, paired with live WSDOT road alerts and Seattle Fire 911 traffic dispatches.</p></div>`;
 }
 
 async function loadPulse(force = false) {
@@ -1825,9 +2174,52 @@ async function loadPulse(force = false) {
     if (!settings.hidden) renderDiagnostics();
   } catch {
     if (!pulse) {
-      pulseEl.innerHTML = '<div class="pulse-bar pulse-error"><div class="pulse-summary"><span class="pulse-kicker">Pulse</span><strong>Temporarily unavailable</strong></div><div class="pulse-controls"><button id="pulse-retry" type="button" class="chip">Retry</button></div></div>';
+      if (activeIncidentCount() > 0) renderPulse();
+      else pulseEl.innerHTML = '<div class="pulse-bar pulse-error"><div class="pulse-summary"><span class="pulse-kicker">Pulse</span><strong>Temporarily unavailable</strong></div><div class="pulse-controls"><button id="pulse-retry" type="button" class="chip">Retry</button></div></div>';
     }
   }
+}
+
+async function loadIncidents(force = false) {
+  if (document.hidden) return;
+  const url = new URL('/api/incidents', location.origin);
+  if (force) url.searchParams.set('_', Date.now());
+  try {
+    const response = await fetch(url, { headers: { Accept: 'application/json' } });
+    if (!response.ok) throw new Error(`Incidents returned ${response.status}`);
+    const next = await response.json();
+    if (!Array.isArray(next.incidents)) throw new Error('Unexpected incidents payload');
+    incidents = next.incidents;
+    incidentsMeta = next.sources || null;
+    if (activeIncidentId && !incidentById(activeIncidentId)) activeIncidentId = null;
+    computeIncidentJoins();
+    renderPulse();
+    if (activeCollections.includes('incidents')) refilter();
+    else {
+      renderCollections();
+      updateCounts();
+      updateObservationBadges();
+      if (view === 'map') renderMapMarkers();
+    }
+    if (modal.open && focusedId) {
+      const focusedCamera = cameraById(focusedId);
+      const host = $('#focus-incidents-host');
+      if (focusedCamera && host) host.innerHTML = renderFocusIncidentsHtml(focusedCamera);
+      if (focusedCamera) renderTimeMachineView(focusedCamera);
+    }
+    if (!settings.hidden) renderDiagnostics();
+  } catch {
+    // Keep last known incidents on transient network error
+  }
+}
+
+function renderFocusIncidentsHtml(camera) {
+  const list = incidentsByCamera.get(camera.id) || [];
+  if (!list.length) return '';
+  const itemsHtml = list.map(({ incident, distanceKm }) => (
+    `<div class="focus-incident-item" data-severity="${escapeHtml(incident.severity)}"><div class="focus-incident-head"><strong>${escapeHtml(incident.sourceLabel)} · ${escapeHtml(incident.category)}</strong><span>${formatMiles(distanceKm)} away · ${timeLabel(incident.reportedAt)} (${pulseTime(incident.reportedAt)})</span></div><p>${escapeHtml(incident.detail)}</p><div class="focus-incident-actions"><button type="button" class="chip" data-focus-incident-map="${escapeHtml(incident.id)}">View on map →</button></div></div>`
+  )).join('');
+  return `<div class="focus-incidents">${itemsHtml}</div>`;
 }
 
 /* Focus Modal */
@@ -1854,11 +2246,13 @@ function openFocus(id, restoreFocusId = null) {
     : '';
   const pinned = pinnedIds.has(camera.id);
   const initialUpdated = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const agencyLabel = camera.agency === 'wsdot' ? 'WSDOT' : 'SDOT';
+  const extLabel = camera.agency === 'wsdot' ? 'WSDOT Travel Center ↗' : 'SDOT page ↗';
   const mediaHtml = camera.videoUrl
     ? `<video id="focus-video" controls muted playsinline autoplay poster="${imageUrl(camera)}"></video><img id="focus-snapshot-fallback" hidden alt="${escapeHtml(camera.label)}" width="960" height="540">`
     : `<img id="focus-snapshot" src="${imageUrl(camera)}" alt="${escapeHtml(camera.label)}" width="960" height="540">`;
 
-  modalBody.innerHTML = `<div class="focus-head"><p class="focus-kicker">Camera inspection · ${index >= 0 ? `${index + 1} / ${set.length}` : ''}</p><h2 id="focus-title">${escapeHtml(camera.label)}</h2><div class="focus-meta-row"><span id="focus-updated" class="focus-updated">Loaded ${initialUpdated}</span>${observationCopy}</div></div><div class="focus-media">${mediaHtml}<img id="history-frame" class="history-frame" hidden alt="Historical frame for ${escapeHtml(camera.label)}"><div id="focus-stream-status" class="stream-status" role="status" hidden></div></div><section id="time-machine" class="time-machine" aria-live="polite"><div class="time-machine-empty"><strong>Traffic Time Machine</strong><span>Loading recent history…</span></div></section><div class="focus-actions"><button id="focus-prev" type="button" class="chip" data-focus="${escapeHtml(prev?.id || id)}" data-nav="focus-prev">← Previous</button><button id="refresh-focus" type="button" class="chip">Refresh</button><button id="focus-pin" type="button" class="chip ${pinned ? 'is-pinned' : ''}" data-pin-camera="${escapeHtml(camera.id)}" data-pin-verbose="1" aria-pressed="${pinned}" aria-label="${pinned ? 'Unpin' : 'Pin'} ${escapeHtml(camera.label)}">${pinned ? '★ Pinned' : '☆ Pin'}</button><button id="focus-next" type="button" class="chip" data-focus="${escapeHtml(next?.id || id)}" data-nav="focus-next">Next →</button>${camera.webUrl ? `<a class="chip" href="${escapeHtml(camera.webUrl)}" target="_blank" rel="noopener noreferrer">SDOT page ↗</a>` : ''}<span class="focus-kbd-hint">←/→ switch · R refresh · Esc close</span></div>${nearby ? `<div class="nearby"><p>Nearby cameras</p><div class="nearby-list">${nearby}</div></div>` : ''}`;
+  modalBody.innerHTML = `<div class="focus-head"><p class="focus-kicker">${agencyLabel} · Camera inspection · ${index >= 0 ? `${index + 1} / ${set.length}` : ''}</p><h2 id="focus-title">${escapeHtml(camera.label)}</h2><div class="focus-meta-row"><span id="focus-updated" class="focus-updated">Loaded ${initialUpdated}</span>${observationCopy}</div></div><div id="focus-incidents-host">${renderFocusIncidentsHtml(camera)}</div><div class="focus-media">${mediaHtml}<img id="history-frame" class="history-frame" hidden alt="Historical frame for ${escapeHtml(camera.label)}"><div id="focus-stream-status" class="stream-status" role="status" hidden></div></div><section id="time-machine" class="time-machine" aria-live="polite"><div class="time-machine-empty"><strong>Traffic Time Machine</strong><span>Loading recent history…</span></div></section><div class="focus-actions"><button id="focus-prev" type="button" class="chip" data-focus="${escapeHtml(prev?.id || id)}" data-nav="focus-prev">← Previous</button><button id="refresh-focus" type="button" class="chip">Refresh</button><button id="focus-pin" type="button" class="chip ${pinned ? 'is-pinned' : ''}" data-pin-camera="${escapeHtml(camera.id)}" data-pin-verbose="1" aria-pressed="${pinned}" aria-label="${pinned ? 'Unpin' : 'Pin'} ${escapeHtml(camera.label)}">${pinned ? '★ Pinned' : '☆ Pin'}</button><button id="focus-next" type="button" class="chip" data-focus="${escapeHtml(next?.id || id)}" data-nav="focus-next">Next →</button>${camera.webUrl ? `<a class="chip" href="${escapeHtml(camera.webUrl)}" target="_blank" rel="noopener noreferrer">${extLabel}</a>` : ''}<span class="focus-kbd-hint">←/→ switch · R refresh · Esc close</span></div>${nearby ? `<div class="nearby"><p>Nearby cameras</p><div class="nearby-list">${nearby}</div></div>` : ''}`;
 
   if (!modal.open) modal.showModal();
   if (restoreFocusId) $(`#${restoreFocusId}`)?.focus();
@@ -1950,6 +2344,7 @@ empty.addEventListener('click', (event) => {
 pulseEl?.addEventListener('click', (event) => {
   if (event.target.closest('#pulse-refresh, #pulse-retry')) {
     loadPulse(true);
+    loadIncidents(true);
     return;
   }
   const expandBtn = event.target.closest('#pulse-expand');
@@ -1963,6 +2358,21 @@ pulseEl?.addEventListener('click', (event) => {
     expandBtn.textContent = pulseExpanded ? 'Hide feed' : `Details${count ? ` (${count})` : ''}`;
     return;
   }
+  if (event.target.closest('[data-toggle-scheduled]')) {
+    showScheduledIncidents = !showScheduledIncidents;
+    renderPulse();
+    return;
+  }
+  const incBtn = event.target.closest('[data-incident-pill]');
+  if (incBtn) {
+    openIncidentOnMap(incBtn.dataset.incidentPill);
+    return;
+  }
+  const incCamBtn = event.target.closest('[data-incident-camera]');
+  if (incCamBtn) {
+    openFocus(incCamBtn.dataset.incidentCamera);
+    return;
+  }
   const eventBtn = event.target.closest('[data-pulse-event]');
   if (eventBtn) {
     openPulseEvent(eventBtn.dataset.pulseEvent);
@@ -1973,6 +2383,13 @@ pulseEl?.addEventListener('click', (event) => {
 });
 
 modalBody.addEventListener('click', (event) => {
+  const incMap = event.target.closest('[data-focus-incident-map]');
+  if (incMap) {
+    const incId = incMap.dataset.focusIncidentMap;
+    closeFocus();
+    openIncidentOnMap(incId);
+    return;
+  }
   const pin = event.target.closest('[data-pin-camera]');
   if (pin) {
     togglePin(pin.dataset.pinCamera);
@@ -2034,6 +2451,10 @@ document.addEventListener('keydown', (event) => {
     setTheater(false, true);
   } else if (event.key === 'Escape' && view === 'map' && selectedMapCameraId) {
     closeMapPreview();
+  } else if (event.key === 'Escape' && view === 'map' && activeIncidentId) {
+    clearIncidentSelection();
+  } else if (event.key === 'Escape' && view === 'map' && activePulseEventId) {
+    clearPulseEvent();
   }
 });
 
@@ -2085,6 +2506,7 @@ document.addEventListener('fullscreenchange', () => {
 $('#settings-toggle').addEventListener('click', () => setSettingsOpen(settings.hidden));
 $('#mobile-settings').addEventListener('click', () => setSettingsOpen(settings.hidden, settings.hidden));
 $('#source-arcgis').addEventListener('click', () => { source = 'arcgis'; syncSourceControls(); });
+$('#source-wsdot')?.addEventListener('click', () => { source = 'wsdot'; syncSourceControls(); });
 $('#source-sdot').addEventListener('click', () => { source = 'sdot'; syncSourceControls(); });
 $('#restore-source').addEventListener('click', () => {
   $('#arcgis-url').value = DEFAULT_ARCGIS;
@@ -2111,6 +2533,7 @@ document.addEventListener('visibilitychange', () => {
   else {
     if (liveGridEnabled && isTileView()) syncLiveGrid();
     loadPulse(false);
+    loadIncidents(false);
   }
 });
 
@@ -2130,6 +2553,7 @@ setInterval(() => {
   if (!document.hidden) loadCameras(false);
 }, 5 * 60 * 1000);
 setInterval(() => loadPulse(false), PULSE_REFRESH_MS);
+setInterval(() => loadIncidents(false), INCIDENTS_REFRESH_MS);
 setInterval(() => {
   if (activeCollections.includes('issues')) refilter();
   else { renderCollections(); updateCounts(); }
@@ -2142,16 +2566,19 @@ setWallDensity(wallDensity, !hasUrlDensity);
 const hydratedViewport = hydrateServerGrid();
 if (!hydratedViewport) refilter();
 setView(view);
-const hydratePulse = () => loadPulse(false);
+const hydrateActivity = () => {
+  loadPulse(false);
+  loadIncidents(false);
+};
 const hydrateCatalog = async () => {
   if (!catalogReady) await loadCameras(false);
-  if ('requestIdleCallback' in window) requestIdleCallback(hydratePulse, { timeout: 2200 });
-  else setTimeout(hydratePulse, 700);
+  if ('requestIdleCallback' in window) requestIdleCallback(hydrateActivity, { timeout: 2200 });
+  else setTimeout(hydrateActivity, 700);
   if (focusedId) openFocus(focusedId);
 };
 if (catalogReady) {
-  if ('requestIdleCallback' in window) requestIdleCallback(hydratePulse, { timeout: 2200 });
-  else setTimeout(hydratePulse, 700);
+  if ('requestIdleCallback' in window) requestIdleCallback(hydrateActivity, { timeout: 2200 });
+  else setTimeout(hydrateActivity, 700);
   if (focusedId) queueMicrotask(() => openFocus(focusedId));
 } else if ('requestIdleCallback' in window) {
   requestIdleCallback(() => hydrateCatalog(), { timeout: 900 });
