@@ -130,6 +130,9 @@ function corridorWeight(label: string): { weight: number; corridor: string | nul
   const value = label.toLowerCase();
   const groups: Array<[string, RegExp[], number]> = [
     ['I-5', [/\bi-?5\b/, /\binterstate 5\b/], 4],
+    ['I-90', [/\bi-?90\b/, /\binterstate 90\b/], 4],
+    ['SR-520', [/\bsr[ -]?520\b/, /\bstate route 520\b/, /\b520 bridge\b/], 4],
+    ['I-405', [/\bi-?405\b/, /\binterstate 405\b/], 3],
     ['Aurora / SR-99', [/\baurora(?: ave(?:nue)?)?\b/, /\bsr[ -]?99\b/], 4],
     ['West Seattle', [/\bwest seattle\b/, /\bspokane (?:st|street)\b/], 4],
     ['Major bridge', [/\bbridge\b/, /\bfremont\b/, /\bballard\b/, /\bmontlake\b/, /\buniversity bridge\b/], 3],

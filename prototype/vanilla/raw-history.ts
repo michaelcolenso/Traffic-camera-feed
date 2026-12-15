@@ -1,5 +1,5 @@
 import { measureRawVisual } from './visual-fingerprint';
-import { isSafeCameraImagePath } from './worker';
+import { resolveUpstreamCameraImageUrl } from './worker';
 
 export type RawHistoryCamera = {
   id: string;
@@ -33,10 +33,9 @@ type ReadyBindings = {
   HISTORY_BUCKET: R2Bucket;
 };
 
-const CAMERA_HOST = 'www.seattle.gov';
 const HISTORY_PREFIX = 'frames/';
-const CAPTURE_BUCKETS = 5;
-const CAPTURE_CONCURRENCY = 6;
+const CAPTURE_BUCKETS = 6;
+const CAPTURE_CONCURRENCY = 8;
 const FRAME_FETCH_TIMEOUT_MS = 8000;
 
 function hasBindings(env: RawHistoryBindings): env is ReadyBindings {
@@ -83,8 +82,8 @@ function mediaType(contentType: string): string {
 }
 
 async function fetchRawFrame(camera: RawHistoryCamera): Promise<FrameOk | FrameSkip> {
-  if (!isSafeCameraImagePath(camera.imagePath)) throw new Error('invalid camera path');
-  const upstream = new URL(camera.imagePath, `https://${CAMERA_HOST}`);
+  const upstream = resolveUpstreamCameraImageUrl(camera.imagePath);
+  if (!upstream) throw new Error('invalid camera path');
   let response: Response;
   try {
     response = await fetch(upstream, {
